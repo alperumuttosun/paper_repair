@@ -1,0 +1,1265 @@
+# Older and newer items in community repair data
+#
+# Data    : Open Repair Alliance, aggregate data set, October 2026 release (CC BY-SA 4.0)
+# Method A: linear probability model with product-type effects
+# Method B: decomposition of the difference into product mix and a within-type part
+#
+# Files that already exist are not downloaded or computed again.
+
+# ---- Setup -------------------------------------------------------------------
+options(timeout = 1800, stringsAsFactors = FALSE, scipen = 999)
+SEED   <- 20261225
+# Bootstrap replications
+N_BOOT <- 1000
+
+# Set your own folder here
+candidates <- c("C:/Users/Alper.Tosun/Desktop/cru130",
+                "C:/Users/autos/OneDrive/Desktop/cru130")
+base_dir   <- candidates[dir.exists(candidates)][1]
+if (is.na(base_dir)) stop("Folder cru130 not found; add your own path to 'candidates'.")
+
+proj <- file.path(base_dir, "paper_repair")
+out  <- file.path(proj, "output")
+fig  <- file.path(proj, "figures")
+for (f in c(out, fig)) dir.create(f, recursive = TRUE, showWarnings = FALSE)
+
+for (pkg in c("data.table", "ggplot2", "ragg"))
+  if (!requireNamespace(pkg, quietly = TRUE)) try(install.packages(pkg, repos = "https://cloud.r-project.org"))
+library(data.table)
+library(ggplot2)
+
+# ---- Functions ---------------------------------------------------------------
+# Repair invalid UTF-8 text
+fix_utf8 <- function(x) {
+  bad <- !validUTF8(x)
+  if (any(bad)) x[bad] <- iconv(x[bad], from = "latin1", to = "UTF-8", sub = "")
+  x[!is.na(x) & x == ""] <- NA
+  x
+}
+
+save_csv <- function(d, name) {
+  fwrite(d, file.path(out, name), bom = TRUE)
+  cat("  saved:", name, "-", nrow(d), "rows\n")
+}
+
+# Download a file unless it is already complete
+fetch <- function(urls, file, size) {
+  if (file.exists(file) && file.size(file) == size) {
+    cat("  already there:", basename(file), "\n"); return(TRUE)
+  }
+  tmp     <- paste0(file, ".tmp")
+  methods <- if (.Platform$OS.type == "windows") c("libcurl", "wininet") else c("libcurl", "auto")
+  for (u in urls) for (m in methods) {
+    tryCatch(suppressWarnings(download.file(u, tmp, mode = "wb", quiet = TRUE, method = m)),
+             error = function(e) NULL)
+    if (file.exists(tmp) && file.size(tmp) == size) {
+      if (file.exists(file)) file.remove(file)
+      file.rename(tmp, file)
+      cat("  downloaded:", basename(file), round(size / 1e6), "MB\n"); return(TRUE)
+    }
+    if (file.exists(tmp)) file.remove(tmp)
+  }
+  FALSE
+}
+
+read_data <- function(file) {
+  d <- fread(file, encoding = "UTF-8", na.strings = c("", "NA"), showProgress = FALSE)
+  for (v in names(d)) if (is.character(d[[v]])) set(d, j = v, value = fix_utf8(d[[v]]))
+  d
+}
+
+code <- function(x) match(x, unique(x))
+
+# Method A: linear probability model, standard errors clustered by repair group
+est_A <- function(z, y, x, effects = NULL, w = rep(1, nrow(z)), cluster2 = NULL) {
+  M <- cbind(as.numeric(z[[y]]), as.matrix(z[, ..x]) * 1)
+  if (is.null(effects)) M <- sweep(M, 2, colSums(M * w) / sum(w)) else {
+    g    <- lapply(effects, function(e) code(z[[e]]))
+    size <- lapply(g, function(k) rowsum(w, k)[, 1])
+    for (i in 1:500) {
+      before <- M[, -1]
+      for (j in seq_along(g)) M <- M - (rowsum(M * w, g[[j]]) / size[[j]])[g[[j]], , drop = FALSE]
+      if (length(g) == 1 || max(abs(M[, -1] - before)) < 1e-6) break
+    }
+  }
+  X   <- M[, -1, drop = FALSE]
+  XXi <- solve(crossprod(X, X * w))
+  b   <- XXi %*% crossprod(X, M[, 1] * w)
+  score <- X * w * as.vector(M[, 1] - X %*% b)
+  clv <- function(id) {
+    s <- rowsum(score, code(id)); G <- nrow(s)
+    diag(XXi %*% crossprod(s) %*% XXi) * G / (G - 1)
+  }
+  V <- clv(z$group_id)
+  if (!is.null(cluster2)) V <- V + clv(z[[cluster2]]) - clv(paste(z$group_id, z[[cluster2]]))
+  se  <- sqrt(V)
+  data.table(est = 100 * b[, 1], lo = 100 * (b[, 1] - 1.96 * se), hi = 100 * (b[, 1] + 1.96 * se), se = 100 * se)
+}
+
+# Method B: decomposition into a within-type part and a product-mix part, group bootstrap
+est_B <- function(z, y, x, B = N_BOOT, w = rep(1, nrow(z)), type_var = "type") {
+  h <- data.table(m = code(z$group_id), t = code(z[[type_var]]), e = z[[x]], b = z[[y]], w = w)
+  h <- h[, .(n = sum(w), k = sum(w * b)), by = .(m, t, e)]
+  both    <- h[, uniqueN(e), by = t][V1 == 2, t]
+  matched <- h[e == 1 & t %in% both, sum(n)] / h[e == 1, sum(n)]
+  h <- h[t %in% both]; h[, t := code(t)]
+  G <- max(h$m); K <- max(h$t); cell <- (h$t - 1) * 2 + h$e + 1
+  calc <- function(w) {
+    s  <- rowsum(cbind(w * h$n, w * h$k), cell)
+    n0 <- s[seq(1, 2 * K, 2), 1]; k0 <- s[seq(1, 2 * K, 2), 2]
+    n1 <- s[seq(2, 2 * K, 2), 1]; k1 <- s[seq(2, 2 * K, 2), 2]
+    raw    <- sum(k1) / sum(n1) - sum(k0) / sum(n0)
+    i      <- n0 > 0 & n1 > 0
+    within <- sum(n1[i] * (k1[i] / n1[i] - k0[i] / n0[i])) / sum(n1[i])
+    c(within, raw - within)
+  }
+  point <- calc(rep(1, nrow(h)))
+  boot  <- replicate(B, calc(tabulate(sample.int(G, G, TRUE), G)[h$m]))
+  ci    <- apply(boot, 1, quantile, c(.025, .975), na.rm = TRUE)
+  100 * c(point[1], ci[, 1], point[2], ci[, 2], matched)
+}
+
+# One row of results: raw difference, method A and method B
+make_row <- function(z, y, x, labels, full = c("type", "country_year", "group_id")) {
+  r <- est_A(z, y, x)
+  t <- est_A(z, y, x, "type")
+  f <- est_A(z, y, x, full)
+  b <- est_B(z, y, x)
+  d <- data.table(n = nrow(z), n_old = sum(z[[x]]),
+                  new_pct = 100 * mean(z[[y]][z[[x]] == 0]), old_pct = 100 * mean(z[[y]][z[[x]] == 1]),
+                  raw = r$est, raw_lo = r$lo, raw_hi = r$hi,
+                  A_type = t$est, A_type_lo = t$lo, A_type_hi = t$hi,
+                  A_full = f$est, A_full_lo = f$lo, A_full_hi = f$hi,
+                  B_type = b[1], B_type_lo = b[2], B_type_hi = b[3],
+                  B_mix = b[4], B_mix_lo = b[5], B_mix_hi = b[6], matched_old_pct = b[7])
+  num <- setdiff(names(d), c("n", "n_old"))
+  d[, (num) := lapply(.SD, round, 1), .SDcols = num]
+  cat(sprintf("  %-46s raw %5.1f | A type %5.1f (%.1f; %.1f) | A full %5.1f (%.1f; %.1f) | B type %5.1f (%.1f; %.1f)\n",
+              paste(unlist(labels), collapse = " / "), d$raw, d$A_type, d$A_type_lo, d$A_type_hi,
+              d$A_full, d$A_full_lo, d$A_full_hi, d$B_type, d$B_type_lo, d$B_type_hi))
+  cbind(as.data.table(labels), d)
+}
+
+# ---- Data --------------------------------------------------------------------
+cat("\n[1] Data\n")
+release <- "d1b2ab5a7b05c96645f5d4afec7951fc912639e1"
+f_pow   <- "OpenRepairData_v0.3_aggregate_202607_eee.csv"
+f_unp   <- "OpenRepairData_v0.3_aggregate_202607_non-eee.csv"
+urls    <- function(f) c(paste0("https://media.githubusercontent.com/media/openrepair/data/", release, "/", f),
+                         paste0("https://github.com/openrepair/data/raw/main/", f))
+
+ok_pow <- fetch(urls(f_pow), file.path(proj, f_pow), 80391622)
+ok_unp <- fetch(urls(f_unp), file.path(proj, f_unp), 35453245)
+
+if (!ok_pow || !ok_unp) stop("The data could not be downloaded. Check the internet connection and run the script again.")
+
+raw <- rbind(read_data(file.path(proj, f_pow))[, power := "powered"],
+             read_data(file.path(proj, f_unp))[, power := "unpowered"])
+raw[, copy := duplicated(raw[, .(data_provider, country, partner_product_category, brand,
+                                 year_of_manufacture, repair_status, group_identifier, event_date, problem)])]
+raw[, `:=`(provider  = chartr("\u00e9", "e", data_provider),
+           group_id  = paste(data_provider, group_identifier),
+           category  = product_category,
+           type      = paste(data_provider, tolower(trimws(partner_product_category))),
+           date      = as.IDate(event_date),
+           made      = suppressWarnings(as.integer(year_of_manufacture)),
+           status    = repair_status,
+           reason    = repair_barrier_if_end_of_life)]
+raw[, id_row := .I]
+raw[, event_year := year(date)]
+raw[, has_year := !is.na(made) & !is.na(event_year) & made >= 1900 & made <= event_year]
+cat("  Records:", nrow(raw), "\n")
+
+# Items with a known production year and repair result
+v <- raw[has_year & !is.na(status) & status != "Unknown" & !is.na(category) & !is.na(type)]
+v[, `:=`(age          = event_year - made,
+         fixed        = as.integer(status == "Fixed"),
+         repairable   = as.integer(status == "Repairable"),
+         end_of_life  = as.integer(status == "End of life"),
+         not_eol      = as.integer(status != "End of life"),
+         pre1980      = as.integer(made < 1980),
+         over20       = as.integer(event_year - made > 20),
+         country_year = paste(country, event_year))]
+
+cuts <- c(1899, 1959, 1969, 1979, 1989, 1999, 2004, 2009, 2014, 2019, 2100)
+labs <- c("before 1960", "1960-69", "1970-79", "1980-89", "1990-99", "2000-04", "2005-09", "2010-14", "2015-19", "2020 and later")
+v[, period := as.character(cut(made, cuts, labels = labs))]
+
+classes <- list(
+  heating    = c("Coffee maker", "Iron", "Kettle", "Toaster", "Hair dryer"),
+  motor      = c("Vacuum", "Food processor", "Power tool", "Fan", "Sewing machine", "Paper shredder", "Aircon/dehumidifier"),
+  electronic = c("Desktop computer", "Digital compact camera", "DSLR/video camera", "Flat screen", "Games console",
+                 "Handheld entertainment device", "Headphones", "Hi-Fi integrated", "Hi-Fi separates", "Laptop", "Mobile",
+                 "PC accessory", "Portable radio", "Printer/scanner", "Projector", "Tablet", "TV and gaming-related accessories"),
+  lighting   = c("Lamp", "Decorative or safety lights"))
+v[, class := fifelse(power == "powered", "other powered", "unpowered")]
+for (k in names(classes)) v[category %in% classes[[k]], class := k]
+cat("  Analysis records:", nrow(v), "| made before 1980:", sum(v$pre1980), "| older than 20 years:", sum(v$over20), "\n")
+
+# ---- Step 00: main comparison ------------------------------------------------
+files00 <- c("step00_coverage.csv", "step00_claim_test.csv", "step00_by_product.csv")
+if (all(file.exists(file.path(out, files00)))) {
+  cat("\n[2] step00 already done, skipped\n")
+} else {
+  set.seed(SEED)
+  cat("\n[2] step00: coverage\n")
+  coverage <- raw[, .(records         = .N,
+                      groups          = uniqueN(group_id),
+                      countries       = uniqueN(country),
+                      with_year       = sum(has_year),
+                      with_year_pct   = round(100 * mean(has_year), 1),
+                      unknown_result  = sum(is.na(status) | status == "Unknown"),
+                      fixed_with_year = round(100 * mean(status[has_year] == "Fixed", na.rm = TRUE), 1),
+                      fixed_no_year   = round(100 * mean(status[!has_year] == "Fixed", na.rm = TRUE), 1),
+                      year_ends_0_5   = round(100 * mean(made[has_year] %% 5 == 0), 1),
+                      exact_copies    = sum(copy)),
+                  by = .(power, provider)][order(power, -records)]
+  save_csv(coverage, "step00_coverage.csv")
+
+  cat("\n[3] step00: claim test (percentage points, old - new)\n")
+  res <- list()
+  for (x in c("pre1980", "over20")) {
+    thr <- if (x == "pre1980") "made before 1980" else "older than 20 years"
+    for (p in c("powered", "unpowered"))
+      res[[length(res) + 1]] <- make_row(v[power == p], "fixed", x, list(sample = "main", power = p, threshold = thr))
+    for (p in c("powered", "unpowered"))
+      res[[length(res) + 1]] <- make_row(v[power == p & copy == FALSE], "fixed", x, list(sample = "no copies", power = p, threshold = thr))
+    for (p in c("powered", "unpowered"))
+      res[[length(res) + 1]] <- make_row(v[power == p], "not_eol", x, list(sample = "repairable counted as success", power = p, threshold = thr))
+    big <- v[power == "powered", .N, by = provider][N >= 5000, provider]
+    if (length(big) > 1) for (q in big)
+      res[[length(res) + 1]] <- make_row(v[power == "powered" & provider == q], "fixed", x, list(sample = q, power = "powered", threshold = thr))
+  }
+  claim <- rbindlist(res)
+  save_csv(claim, "step00_claim_test.csv")
+
+  cat("\n[4] step00: differences by product (older than 20 years - newer)\n")
+  by_product <- rbindlist(lapply(unique(v$category), function(k) {
+    z <- v[category == k]
+    if (sum(z$over20) < 100 || sum(1 - z$over20) < 100) return(NULL)
+    a <- est_A(z, "fixed", "over20", "type")
+    data.table(power = z$power[1], product = k, n = nrow(z), n_over20 = sum(z$over20), n_pre1980 = sum(z$pre1980),
+               fixed_new = 100 * mean(z$fixed[z$over20 == 0]), fixed_old = 100 * mean(z$fixed[z$over20 == 1]),
+               diff = a$est, lo = a$lo, hi = a$hi, se = a$se)
+  }))
+  by_product[, p := 2 * pnorm(-abs(diff / se))]
+  by_product[, q_BH := p.adjust(p, "BH")]
+  by_product[, result := fcase(q_BH < .05 & diff > 0, "older better", q_BH < .05 & diff < 0, "newer better", default = "unclear")]
+  num <- c("fixed_new", "fixed_old", "diff", "lo", "hi")
+  by_product[, (num) := lapply(.SD, round, 1), .SDcols = num]
+  by_product[, `:=`(se = round(se, 3), p = signif(p, 3), q_BH = signif(q_BH, 3))]
+  setorder(by_product, power, -diff)
+  print(by_product[, .N, by = .(power, result)])
+  save_csv(by_product, "step00_by_product.csv")
+}
+
+# ---- Step 01: production periods and outcomes --------------------------------
+files01 <- c("step01_production_period.csv", "step01_outcomes_and_reasons.csv", "step01_device_class.csv", "step01_same_age.csv")
+if (all(file.exists(file.path(out, files01)))) {
+  cat("\n[5] step01 already done, skipped\n")
+} else {
+  set.seed(SEED)
+  # Production period
+  cat("\n[5] step01: production period (reference 2010-14)\n")
+  others <- setdiff(labs, "2010-14")
+  dummy  <- paste0("d", seq_along(others))
+  for (i in seq_along(others)) v[, (dummy[i]) := as.integer(period == others[i])]
+  period_res <- rbindlist(lapply(c("powered", "unpowered"), function(p) {
+    z <- v[power == p]
+    r <- est_A(z, "fixed", dummy)
+    t <- est_A(z, "fixed", dummy, "type")
+    f <- est_A(z, "fixed", dummy, c("type", "country_year", "group_id"))
+    b <- t(sapply(dummy, function(d) est_B(z[period == "2010-14" | get(d) == 1], "fixed", d)))
+    d <- data.table(power = p, period = others, n = sapply(dummy, function(d) sum(z[[d]])),
+                    fixed_pct = sapply(others, function(o) 100 * mean(z$fixed[z$period == o])),
+                    raw = r$est, raw_lo = r$lo, raw_hi = r$hi, A_type = t$est, A_type_lo = t$lo, A_type_hi = t$hi,
+                    A_full = f$est, A_full_lo = f$lo, A_full_hi = f$hi, B_type = b[, 1], B_type_lo = b[, 2], B_type_hi = b[, 3])
+    ref <- data.table(power = p, period = "2010-14", n = sum(z$period == "2010-14"), fixed_pct = 100 * mean(z$fixed[z$period == "2010-14"]))
+    rbind(d, ref, fill = TRUE)[match(labs, period)]
+  }))
+  num <- setdiff(names(period_res), c("power", "period", "n"))
+  period_res[, (num) := lapply(.SD, round, 1), .SDcols = num]
+  print(period_res[, .(power, period, n, fixed_pct, raw, A_type, A_full, A_full_lo, A_full_hi, B_type)])
+  save_csv(period_res, "step01_production_period.csv")
+
+  # Outcomes and reasons for failure
+  cat("\n[6] step01: outcomes and reasons for failure (older than 20 years - newer)\n")
+  rows <- list()
+  for (p in c("powered", "unpowered")) for (y in c("fixed", "repairable", "end_of_life"))
+    rows[[length(rows) + 1]] <- make_row(v[power == p], y, "over20", list(part = "outcome", power = p, item = y))
+  w <- v[power == "powered" & end_of_life == 1 & !is.na(reason)]
+  if (nrow(w) >= 1000) for (r in sort(unique(w$reason))) {
+    w[, is_reason := as.integer(reason == r)]
+    rows[[length(rows) + 1]] <- make_row(w, "is_reason", "over20", list(part = "reason for failure", power = "powered", item = r))
+  }
+  save_csv(rbindlist(rows), "step01_outcomes_and_reasons.csv")
+
+  # Device class
+  cat("\n[7] step01: device class (older than 20 years - newer)\n")
+  class_res <- rbindlist(lapply(intersect(c(names(classes), "other powered"), unique(v$class)),
+                                function(k) make_row(v[class == k], "fixed", "over20", list(class = k))))
+  bp <- fread(file.path(out, "step00_by_product.csv"), encoding = "UTF-8")[power == "powered"]
+  wt <- 1 / bp$se^2
+  Q  <- sum(wt * (bp$diff - sum(wt * bp$diff) / sum(wt))^2)
+  het <- data.table(class = paste("heterogeneity test,", nrow(bp), "powered products"), Q = round(Q, 1), df = nrow(bp) - 1,
+                    p = signif(pchisq(Q, nrow(bp) - 1, lower.tail = FALSE), 3), I2_pct = round(max(0, 100 * (1 - (nrow(bp) - 1) / Q)), 1))
+  print(het)
+  save_csv(rbind(class_res, het, fill = TRUE), "step01_device_class.csv")
+
+  # Items of the same age, later and earlier models
+  cat("\n[8] step01: same age, later - earlier models\n")
+  u <- v[(event_year >= 2017 & event_year <= 2022) | event_year >= 2024]
+  u[, later := as.integer(event_year >= 2024)]
+  u[, age_band := as.character(cut(age, c(-1, 5, 10, 20, 200), labels = c("0-5 years", "6-10 years", "11-20 years", "over 20 years")))]
+  same_age <- rbindlist(lapply(c("powered", "unpowered"), function(p)
+    rbindlist(lapply(c("0-5 years", "6-10 years", "11-20 years", "over 20 years"), function(a)
+      make_row(u[power == p & age_band == a], "fixed", "later", list(power = p, age_band = a), full = c("type", "group_id"))))))
+  setnames(same_age, c("n_old", "new_pct", "old_pct", "matched_old_pct"),
+           c("n_later", "earlier_pct", "later_pct", "matched_later_pct"))
+  save_csv(same_age, "step01_same_age.csv")
+}
+
+# ---- Variables used from step 02 onwards -------------------------------------
+known <- raw[!is.na(status) & status != "Unknown" & !is.na(category)]
+known[, p_year := mean(has_year), by = .(provider, category, status, event_year)]
+known[, g_year := mean(has_year), by = .(group_id, power)]
+v[known, on = "id_row", `:=`(p_year = i.p_year, g_year = i.g_year)]
+# Weight for missing production years, largest 1% capped
+v[, w_year := pmin(1 / p_year, quantile(1 / p_year, .99))]
+v[, broad := paste(provider, category)]
+
+fail <- v[power == "powered" & end_of_life == 1]
+fail[, has_reason := as.integer(!is.na(reason))]
+fail[, p_reason := mean(has_reason), by = .(provider, category, over20, event_year)]
+fail[, g_reason := mean(has_reason), by = group_id]
+fail[, w_reason := pmin(1 / p_reason, quantile(1 / p_reason[has_reason == 1], .99))]
+fail[, `:=`(no_open = as.integer(!is.na(reason) & reason == "No way to open product"),
+            no_parts = as.integer(!is.na(reason) & reason == "Spare parts not available"))]
+
+# One spelling per brand
+clean_brand <- function(b) {
+  b <- chartr("\u00e4\u00e0\u00e1\u00e2\u00e9\u00e8\u00ea\u00eb\u00f6\u00f3\u00f4\u00fc\u00f8\u00e7", "aaaaeeeeooouoc", tolower(trimws(b)))
+  b <- gsub("[^a-z0-9]", "", b, perl = TRUE)
+  b[b %in% c("phillips", "philipps")] <- "philips"
+  b[b %in% c("", "x", "xx", "xxx", "unknown", "unkown", "unknow", "unknonwn", "onbekend", "nietbekend", "unbekannt", "inconnu", "none", "na",
+             "nvt", "nobrand", "noname", "generic", "various", "divers", "diverse", "geen", "geenidee", "keine", "ohne", "sans",
+             "sansmarque", "merkloos", "homemade", "handmade", "selfmade", "zelfgemaakt", "other", "misc", "diy")] <- NA
+  b
+}
+
+# One robustness check
+check <- function(result, name, z, y, x, w = rep(1, nrow(z)), type_var = "type") {
+  if (nrow(z) < 500 || sum(z[[x]]) < 50) return(NULL)
+  a <- est_A(z, y, x, type_var, w)
+  f <- est_A(z, y, x, c(type_var, "country_year", "group_id"), w)
+  b <- est_B(z, y, x, w = w, type_var = type_var)
+  d <- data.table(result = result, check = name, n = nrow(z), n_old = sum(z[[x]]),
+                  A_type = a$est, A_type_lo = a$lo, A_type_hi = a$hi, A_full = f$est, A_full_lo = f$lo, A_full_hi = f$hi,
+                  B_type = b[1], B_type_lo = b[2], B_type_hi = b[3])
+  num <- setdiff(names(d), c("result", "check", "n", "n_old"))
+  d[, (num) := lapply(.SD, round, 1), .SDcols = num]
+  cat(sprintf("  %-34s %-42s A type %5.1f (%.1f; %.1f) | A full %5.1f | B type %5.1f\n", result, name,
+              d$A_type, d$A_type_lo, d$A_type_hi, d$A_full, d$B_type))
+  d
+}
+
+# Checks repeated for each main result
+all_checks <- function(result, z, y, x) {
+  big <- z[, .N, by = country][order(-N)][1:4, country]
+  r <- list(check(result, "main result", z, y, x),
+            check(result, "production years ending in 0 or 5 dropped", z[made %% 5 != 0], y, x),
+            check(result, "missing years: weighted", z, y, x, w = z$w_year),
+            check(result, "groups that record the year in 80%+", z[g_year >= .8], y, x),
+            check(result, "broad product categories", z, y, x, type_var = "broad"),
+            check(result, "exact copies dropped", z[copy == FALSE], y, x),
+            check(result, "events from 2023 onwards", z[event_year >= 2023], y, x))
+  if (x == "over20") r <- c(r, list(check(result, "ages 18-22 dropped", z[age < 18 | age > 22], y, x)))
+  c(r, lapply(big, function(k) check(result, paste("without", k), z[country != k], y, x)))
+}
+
+# ---- Step 02: sample, product mix, robustness --------------------------------
+files02 <- c("step02_sample.csv", "step02_product_mix.csv", "step02_robustness.csv")
+if (all(file.exists(file.path(out, files02)))) {
+  cat("\n[9] step02 already done, skipped\n")
+} else {
+  set.seed(SEED)
+
+  # Sample
+  cat("\n[9] step02: sample\n")
+  flow <- raw[, .(all_records = .N, result_known = sum(!is.na(status) & status != "Unknown"),
+                  year_known = sum(has_year)), by = power]
+  desc <- v[, .(analysis_records = .N, groups = uniqueN(group_id), countries = uniqueN(country),
+                first_event = min(event_year), last_event = max(event_year),
+                median_age = as.numeric(median(age)), over20 = sum(over20), over20_pct = round(100 * mean(over20), 1),
+                pre1980 = sum(pre1980), fixed_pct = round(100 * mean(fixed), 1), repairable_pct = round(100 * mean(repairable), 1),
+                end_of_life_pct = round(100 * mean(end_of_life), 1),
+                failed_with_reason = sum(end_of_life == 1 & !is.na(reason)), failed_total = sum(end_of_life)), by = power]
+  sample_tab <- merge(flow, desc, by = "power")
+  print(t(sample_tab))
+  save_csv(sample_tab, "step02_sample.csv")
+
+  # Product mix
+  cat("\n[10] step02: product mix (older than 20 years against newer)\n")
+  mix <- v[, .(n_old = sum(over20), n_new = sum(1 - over20), fixed_new = mean(fixed[over20 == 0])), by = .(power, category)]
+  mix[, `:=`(share_old = n_old / sum(n_old), share_new = n_new / sum(n_new), all_new = sum(fixed_new * n_new, na.rm = TRUE) / sum(n_new)), by = power]
+  mix[, contribution := 100 * (share_old - share_new) * (fixed_new - all_new)]
+  mix[, `:=`(share_old = round(100 * share_old, 1), share_new = round(100 * share_new, 1),
+             fixed_new = round(100 * fixed_new, 1), contribution = round(contribution, 2), all_new = NULL)]
+  setorder(mix, -power, -contribution)
+  print(mix[power == "powered"][c(1:6, (.N - 2):.N)])
+  save_csv(mix, "step02_product_mix.csv")
+
+  # Robustness
+  cat("\n[11] step02: robustness (points, percent interval)\n")
+  peak <- v[power == "powered" & ((made >= 1970 & made <= 1989) | made >= 2010)]
+  peak[, made7089 := as.integer(made <= 1989)]
+  rob <- c(all_checks("powered: older items", v[power == "powered"], "fixed", "over20"),
+           all_checks("powered: made 1970-89", peak, "fixed", "made7089"),
+           all_checks("unpowered: older items", v[power == "unpowered"], "fixed", "over20"))
+  for (p in c("powered", "unpowered")) for (a in c(10, 15, 25, 30, 40)) {
+    z <- v[power == p]; z[, older := as.integer(age > a)]
+    rob <- c(rob, list(check(paste0(p, ": older items"), paste("threshold: older than", a, "years"), z, "fixed", "older")))
+  }
+  if (sum(fail$has_reason) >= 1000) for (y in c("no_open", "no_parts")) {
+    nm <- if (y == "no_open") "failed: no way to open" else "failed: spare parts not available"
+    rob <- c(rob, all_checks(nm, fail[has_reason == 1], y, "over20"),
+             list(check(nm, "missing reasons: weighted", fail[has_reason == 1], y, "over20", w = fail[has_reason == 1, w_reason]),
+                  check(nm, "groups that record the reason in 80%+", fail[has_reason == 1 & g_reason >= .8], y, "over20"),
+                  check(nm, "missing reason counted as another reason", fail, y, "over20")))
+  }
+  rob <- rbindlist(rob)
+  save_csv(rob, "step02_robustness.csv")
+  cat("\n  Range of the estimates over all checks:\n")
+  print(rob[!grepl("threshold", check), .(checks = .N, main = A_type[1], lowest = min(A_type), highest = max(A_type),
+                                         interval_excludes_0 = sum(A_type_lo > 0 | A_type_hi < 0)), by = result])
+}
+
+# ---- Step 03: parts of the difference and further checks ---------------------
+files03 <- c("step03_gap_parts.csv", "step03_checks.csv", "step03_reasons_per_100.csv",
+             "step03_organisations_countries.csv", "step03_age_bands.csv", "step03_facts.csv")
+if (all(file.exists(file.path(out, files03)))) {
+  cat("\n[12] step03 already done, skipped\n")
+} else {
+  todo <- function(name) {
+    if (file.exists(file.path(out, name))) { cat("  already done:", name, "\n"); return(FALSE) }
+    set.seed(SEED); TRUE
+  }
+  samples <- list(c("powered", "pre1980"), c("powered", "over20"), c("unpowered", "pre1980"), c("unpowered", "over20"))
+  title   <- function(p, x) paste0(p, ": ", if (x == "pre1980") "made before 1980" else "older than 20 years")
+  round1  <- function(d, skip) { num <- setdiff(names(d), skip); d[, (num) := lapply(.SD, round, 1), .SDcols = num]; d }
+
+  v[raw, on = "id_row", brand_clean := clean_brand(i.brand)]
+  v[, type_brand := paste(type, brand_clean)]
+  known[, p_year2 := mean(has_year), by = .(provider, category, event_year)]
+  v[known, on = "id_row", p_year2 := i.p_year2]
+  v[, w_year2 := pmin(1 / p_year2, quantile(1 / p_year2, .99))]
+
+  # Parts of the raw difference
+  cat("\n[12] step03: parts of the raw difference\n")
+  if (todo("step03_gap_parts.csv")) {
+    gap_parts <- function(z, x, B = N_BOOT) {
+      h <- data.table(m = code(z$group_id), t = code(z$type), c = code(z$broad), e = z[[x]], b = z$fixed)
+      cat_of <- h[, .N, by = .(t, c)][order(t, -N)][, .(c = c[1]), by = t][order(t), c]
+      h  <- h[, .(n = .N, k = sum(b)), by = .(m, t, c, e)]
+      G  <- max(h$m); Kt <- max(h$t); Kc <- max(h$c)
+      sums <- function(x, f) { s <- rowsum(x, f); o <- matrix(0, nlevels(f), 2); o[as.integer(rownames(s)), ] <- s; o }
+      ct <- factor((h$t - 1) * 2 + h$e + 1, levels = seq_len(2 * Kt))
+      cc <- factor((h$c - 1) * 2 + h$e + 1, levels = seq_len(2 * Kc))
+      split <- function(n0, k0, n1, k1) {
+        i  <- n0 > 0 & n1 > 0
+        d  <- k1[i] / n1[i] - k0[i] / n0[i]
+        rm <- sum(k1[i]) / sum(n1[i]) - sum(k0[i]) / sum(n0[i])
+        wo <- sum(n1[i] * d) / sum(n1[i]); wn <- sum(n0[i] * d) / sum(n0[i])
+        list(i = i, v = c(rm, wo, wn, (wo + wn) / 2, sum(n1[i]) / sum(n1), sum(n0[i]) / sum(n0)))
+      }
+      calc <- function(w) {
+        s  <- sums(cbind(w * h$n, w * h$k), ct); u <- seq(1, 2 * Kt, 2)
+        n0 <- s[u, 1]; k0 <- s[u, 2]; n1 <- s[u + 1, 1]; k1 <- s[u + 1, 2]
+        q  <- sums(cbind(w * h$n, w * h$k), cc); g <- seq(1, 2 * Kc, 2)
+        raw <- sum(k1) / sum(n1) - sum(k0) / sum(n0)
+        a  <- split(n0, k0, n1, k1)
+        b  <- split(q[g, 1], q[g, 2], q[g + 1, 1], q[g + 1, 2])$v
+        j  <- a$i; y <- rowsum(cbind(n0, k0, n1, k1)[j, , drop = FALSE], cat_of[j])
+        nb <- split(y[, 1], y[, 2], y[, 3], y[, 4])$v[2]
+        a  <- a$v
+        part <- function(s) c(s[1:4], raw - s[1], s[1] - s[2:4], (s[1] - s[2:4]) / s[1], s[5:6])
+        100 * c(raw, part(a), part(b), a[1] - nb, nb - a[2])
+      }
+      point <- calc(rep(1, nrow(h)))
+      boot  <- replicate(B, calc(tabulate(sample.int(G, G, TRUE), G)[h$m]))
+      ci    <- apply(boot, 1, quantile, c(.025, .975), na.rm = TRUE)
+      p1 <- c("raw difference, comparable types", "within types: weights of older items", "within types: weights of newer items",
+              "within types: average weights", "types without a counterpart", "product mix: weights of older items",
+              "product mix: weights of newer items", "product mix: average weights", "product mix share (%): weights of older items",
+              "product mix share (%): weights of newer items", "product mix share (%): average weights",
+              "older items covered (%)", "newer items covered (%)")
+      data.table(types = c("all", rep("detailed labels", 13), rep("broad categories", 13), "detailed labels", "detailed labels"),
+                 part  = c("raw difference, all items", p1, p1, "product mix between categories", "product mix between labels within categories"),
+                 est = point, lo = ci[1, ], hi = ci[2, ])[grepl("covered", part), `:=`(lo = NA, hi = NA)][]
+    }
+    parts <- rbindlist(lapply(samples, function(s) {
+      d <- gap_parts(v[power == s[1]], s[2])
+      cat(sprintf("  %-32s raw %5.1f = within %5.1f + mix %5.1f + no counterpart %5.1f | mix share %3.0f%% (%.0f; %.0f)\n", title(s[1], s[2]),
+                  d$est[1], d$est[3], d$est[7], d$est[6], d$est[10], d$lo[10], d$hi[10]))
+      cbind(result = title(s[1], s[2]), d)
+    }))
+    save_csv(round1(parts, c("result", "types", "part")), "step03_gap_parts.csv")
+  }
+
+  # Further checks
+  cat("\n[13] step03: more checks (this is the longest part)\n")
+  if (todo("step03_checks.csv")) {
+    odds_ratio <- function(z, x, B = N_BOOT) {
+      h <- data.table(m = code(z$group_id), t = code(z$type), e = z[[x]], b = z$fixed)[, .(n = .N), by = .(m, t, e, b)]
+      G <- max(h$m); K <- max(h$t); cell <- (h$t - 1) * 4 + h$e * 2 + h$b + 1
+      calc <- function(w) {
+        s <- rowsum(w * h$n, cell); o <- numeric(4 * K); o[as.integer(rownames(s))] <- s; o <- matrix(o, 4)
+        n <- colSums(o); i <- n > 0
+        sum(o[4, i] * o[1, i] / n[i]) / sum(o[3, i] * o[2, i] / n[i])
+      }
+      b <- replicate(B, calc(tabulate(sample.int(G, G, TRUE), G)[h$m]))
+      round(c(calc(rep(1, nrow(h))), quantile(b, c(.025, .975))), 2)
+    }
+
+    more <- list()
+    for (s in samples) {
+      z  <- v[power == s[1]]; x <- s[2]; nm <- title(s[1], x)
+      if (x == "pre1980") more <- c(more, all_checks(nm, z, "fixed", x)) else more <- c(more, list(check(nm, "main result", z, "fixed", x)))
+      k  <- z[!is.na(brand_clean)]
+      more <- c(more, list(
+        check(nm, "compared with items made since 2010", z[get(x) == 1 | made >= 2010], "fixed", x),
+        check(nm, "repairable counted as success", z, "not_eol", x),
+        check(nm, "missing years: weighted, repair result not used", z, "fixed", x, w = z$w_year2),
+        check(nm, "known brand: same type", k, "fixed", x),
+        check(nm, "known brand: same type and brand", k, "fixed", x, type_var = "type_brand")))
+      a <- est_A(z, "fixed", x, "type", cluster2 = "type")
+      more <- c(more, list(data.table(result = nm, check = "clustered by group and product type", n = nrow(z), n_old = sum(z[[x]]),
+                                      A_type = round(a$est, 1), A_type_lo = round(a$lo, 1), A_type_hi = round(a$hi, 1))))
+      o <- odds_ratio(z, x)
+      more <- c(more, list(data.table(result = nm, check = "odds ratio stratified by product type", n = nrow(z), n_old = sum(z[[x]]),
+                                      odds_ratio = o[1], odds_ratio_lo = o[2], odds_ratio_hi = o[3])))
+    }
+    more <- rbindlist(more, fill = TRUE)
+    print(more[is.na(A_full), .(result, check, A_type, A_type_lo, A_type_hi, odds_ratio, odds_ratio_lo, odds_ratio_hi)])
+    save_csv(more, "step03_checks.csv")
+  }
+
+  # Reasons for failure per 100 items
+  cat("\n[14] step03: reasons for failure per 100 items\n")
+  if (todo("step03_reasons_per_100.csv")) {
+    z <- v[power == "powered"]
+    kinds <- sort(unique(z[end_of_life == 1 & !is.na(reason), reason]))
+    per100 <- list()
+    if (length(kinds)) {
+      z[, eol_known := as.integer(end_of_life == 1 & !is.na(reason))]
+      z[, `:=`(m1 = sum(eol_known), p1 = sum(eol_known) / sum(end_of_life)), by = .(provider, category, over20)]
+      z[, `:=`(m2 = sum(eol_known), p2 = sum(eol_known) / sum(end_of_life)), by = .(provider, over20)]
+      z[, p_rec := fcase(m1 >= 10, p1, m2 >= 10, p2, default = NA_real_)]
+      z[is.na(p_rec), p_rec := mean(fail$has_reason)]
+      for (r in kinds) {
+        z[, hit := as.integer(eol_known == 1 & reason == r)]
+        z[, y := hit / p_rec]
+        per100[[length(per100) + 1]] <- make_row(z, "y", "over20", list(version = "weighted for missing reasons", item = r))
+        per100[[length(per100) + 1]] <- make_row(z, "hit", "over20", list(version = "recorded reasons only", item = r))
+      }
+      z[, hit := as.integer(end_of_life == 1 & is.na(reason))]
+      per100[[length(per100) + 1]] <- make_row(z, "hit", "over20", list(version = "recorded reasons only", item = "Reason not recorded"))
+    }
+    per100 <- rbindlist(per100)
+    save_csv(per100, "step03_reasons_per_100.csv")
+  }
+
+  # Organisations and countries
+  cat("\n[15] step03: organisations and countries\n")
+  if (todo("step03_organisations_countries.csv")) {
+    describe <- function(k, a) {
+      d <- data.table(known_result = nrow(k), with_year_pct = 100 * mean(k$has_year),
+                      fixed_with_year = 100 * mean(k$status[k$has_year] == "Fixed"), fixed_no_year = 100 * mean(k$status[!k$has_year] == "Fixed"),
+                      analysed = nrow(a), groups = uniqueN(a$group_id), countries = uniqueN(a$country),
+                      first_event = if (nrow(a)) min(a$event_year) else NA, last_event = if (nrow(a)) max(a$event_year) else NA,
+                      over20_pct = 100 * mean(a$over20), fixed_pct = 100 * mean(a$fixed), repairable_pct = 100 * mean(a$repairable),
+                      end_of_life_pct = 100 * mean(a$end_of_life))
+      for (x in c("over20", "pre1980")) if (sum(a[[x]]) >= 300 && sum(1 - a[[x]]) >= 300) {
+        r <- est_A(a, "fixed", x); t <- est_A(a, "fixed", x, "type"); e <- est_A(a, "end_of_life", x, "type")
+        d[, paste0(x, c("_raw", "_raw_lo", "_raw_hi", "_type", "_type_lo", "_type_hi", "_eol", "_eol_lo", "_eol_hi")) :=
+            list(r$est, r$lo, r$hi, t$est, t$lo, t$hi, e$est, e$lo, e$hi)]
+      }
+      d
+    }
+    org <- list()
+    for (p in c("powered", "unpowered")) {
+      kp <- known[power == p]; ap <- v[power == p]
+      org <- c(org, list(cbind(level = "all", power = p, name = "all records", describe(kp, ap))))
+      for (q in kp[, .N, by = provider][order(-N), provider])
+        org <- c(org, list(cbind(level = "organisation", power = p, name = q, describe(kp[provider == q], ap[provider == q]))))
+      for (q in ap[, .N, by = country][order(-N)][seq_len(min(10, .N)), country])
+        org <- c(org, list(cbind(level = "country", power = p, name = q, describe(kp[country == q], ap[country == q]))))
+    }
+    org <- rbindlist(org, fill = TRUE)
+    save_csv(round1(org, c("level", "power", "name", "known_result", "analysed", "groups", "countries", "first_event", "last_event")),
+             "step03_organisations_countries.csv")
+  }
+
+  # Age bands
+  cat("\n[16] step03: age bands (reference 0-2 years)\n")
+  if (todo("step03_age_bands.csv")) {
+    band_labs <- c("0-2 years", "3-5 years", "6-10 years", "11-15 years", "16-20 years", "21-30 years", "31-40 years", "over 40 years")
+    v[, band := as.character(cut(age, c(-1, 2, 5, 10, 15, 20, 30, 40, 200), labels = band_labs))]
+    v[, age10 := age / 10]
+    oth <- band_labs[-1]; bd <- paste0("b", seq_along(oth))
+    for (i in seq_along(oth)) v[, (bd[i]) := as.integer(band == oth[i])]
+    bands <- rbindlist(lapply(c("powered", "unpowered"), function(p) {
+      z <- v[power == p]
+      r <- est_A(z, "fixed", bd); t <- est_A(z, "fixed", bd, "type"); f <- est_A(z, "fixed", bd, c("type", "country_year", "group_id"))
+      b <- t(sapply(bd, function(d) est_B(z[band == band_labs[1] | get(d) == 1], "fixed", d)))
+      d <- data.table(power = p, band = oth, n = sapply(bd, function(d) sum(z[[d]])), fixed_pct = sapply(oth, function(o) 100 * mean(z$fixed[z$band == o])),
+                      raw = r$est, raw_lo = r$lo, raw_hi = r$hi, A_type = t$est, A_type_lo = t$lo, A_type_hi = t$hi,
+                      A_full = f$est, A_full_lo = f$lo, A_full_hi = f$hi, B_type = b[, 1], B_type_lo = b[, 2], B_type_hi = b[, 3])
+      ref <- data.table(power = p, band = band_labs[1], n = sum(z$band == band_labs[1]), fixed_pct = 100 * mean(z$fixed[z$band == band_labs[1]]))
+      lin <- lapply(list(NULL, "type", c("type", "country_year", "group_id")), function(e) est_A(z, "fixed", "age10", e))
+      tr  <- data.table(power = p, band = "linear trend per 10 years", n = nrow(z), raw = lin[[1]]$est, raw_lo = lin[[1]]$lo, raw_hi = lin[[1]]$hi,
+                        A_type = lin[[2]]$est, A_type_lo = lin[[2]]$lo, A_type_hi = lin[[2]]$hi, A_full = lin[[3]]$est, A_full_lo = lin[[3]]$lo, A_full_hi = lin[[3]]$hi)
+      rbind(ref, d, tr, fill = TRUE)
+    }))
+    num <- setdiff(names(bands), c("power", "band", "n"))
+    bands[, (num) := lapply(.SD, round, 2), .SDcols = num]
+    print(bands[, .(power, band, n, fixed_pct, raw, A_type, A_type_lo, A_type_hi, A_full, B_type)])
+    save_csv(bands, "step03_age_bands.csv")
+  }
+
+  # Single numbers
+  cat("\n[17] step03: single numbers\n")
+  if (todo("step03_facts.csv")) {
+    facts <- list()
+    add <- function(topic, power, quantity, value, lo = NA, hi = NA) facts[[length(facts) + 1]] <<-
+      data.table(topic = topic, power = power, quantity = quantity, value = round(value, 2), lo = round(lo, 2), hi = round(hi, 2))
+    has_result <- raw[, !is.na(status) & status != "Unknown"]
+    for (p in c("powered", "unpowered")) {
+      i <- raw$power == p; a <- v[power == p]; k <- known[power == p & !is.na(type)]
+      add("sample flow", p, "all records", sum(i))
+      add("sample flow", p, "known repair result", sum(i & has_result))
+      add("sample flow", p, "known repair result and product label", sum(i & has_result & !is.na(raw$type) & !is.na(raw$category)))
+      add("sample flow", p, "analysed: also a usable production year", nrow(a))
+      add("sample flow", p, "production year recorded but not usable", sum(i & !is.na(raw$made) & !raw$has_year))
+      act <- k[, .(any = any(has_year)), by = provider][any == TRUE, provider]
+      k2  <- k[provider %in% act][, `:=`(fixed = as.integer(status == "Fixed"), hy = as.integer(has_year), country_year = paste(country, event_year))]
+      add("missing years", p, "records from organisations that never supply the year (%)", 100 * mean(!k$provider %in% act))
+      add("missing years", p, "year recorded, other organisations (%)", 100 * mean(k2$hy))
+      e <- est_A(k2, "fixed", "hy"); add("missing years", p, "success: year recorded minus not recorded, raw", e$est, e$lo, e$hi)
+      e <- est_A(k2, "fixed", "hy", c("type", "country_year", "group_id"))
+      add("missing years", p, "success: year recorded minus not recorded, same type, group and country-year", e$est, e$lo, e$hi)
+      for (x in c("pre1980", "over20")) {
+        e <- est_A(a, "fixed", x, "type")$est; s1 <- nrow(a) / nrow(k); s2 <- mean(k2$hy)
+        add("missing years", p, paste0("difference among items without a year that gives zero overall, ", x, ", all records"), -e * s1 / (1 - s1))
+        add("missing years", p, paste0("difference among items without a year that gives zero overall, ", x, ", organisations with years"), -e * s2 / (1 - s2))
+      }
+      for (w in c("w_year", "w_year2")) {
+        lab <- if (w == "w_year") "weights" else "weights without the repair result"; u <- a[[w]]
+        add(lab, p, "median", median(u)); add(lab, p, "95th percentile", quantile(u, .95)); add(lab, p, "largest, after capping", max(u))
+        add(lab, p, "largest, before capping", max(1 / a[[if (w == "w_year") "p_year" else "p_year2"]]))
+        add(lab, p, "effective sample size (%)", 100 * sum(u)^2 / sum(u^2) / length(u))
+      }
+      s <- a[, .(n = .N), by = type]
+      add("labels", p, "number of labels", nrow(s)); add("labels", p, "labels used once (%)", 100 * mean(s$n == 1))
+      add("labels", p, "items with a label used 20 times or more (%)", 100 * sum(s$n[s$n >= 20]) / sum(s$n))
+      for (x in c("pre1980", "over20")) {
+        s <- a[, .(o = sum(get(x)), n = sum(1 - get(x))), by = type]
+        add("labels", p, paste0("labels with older and newer items, ", x), sum(s$o > 0 & s$n > 0))
+        add("labels", p, paste0("older items in labels with 10+ older and 10+ newer items (%), ", x), 100 * sum(s$o[s$o >= 10 & s$n >= 10]) / sum(s$o))
+      }
+      add("brand", p, "brand known (%)", 100 * mean(!is.na(a$brand_clean)))
+      s <- a[!is.na(brand_clean), .(o = sum(over20), n = sum(1 - over20)), by = type_brand]
+      add("brand", p, "older items with a newer item of the same type and brand (%), over20", 100 * sum(s$o[s$n > 0]) / sum(s$o))
+    }
+    for (o in 0:1) add("reasons", "powered", paste("reason recorded (%),", if (o) "older than 20 years" else "newer"), 100 * fail[over20 == o, mean(has_reason)])
+    for (x in c("pre1980", "over20")) { e <- est_A(v, "fixed", x); add("powered and unpowered combined", "all", paste("raw difference,", x), e$est, e$lo, e$hi) }
+    outside <- c("NZL", "AUS", "CAN", "USA", "ISR", "HKG", "ARG", "TWN", "MYS", "UGA", "BEN", "KOR", "TUN", "ZAF")
+    add("sample", "all", "records from Europe (%)", 100 * mean(!v$country %in% outside))
+    add("sample", "all", "events since 2023 (%)", 100 * mean(v$event_year >= 2023))
+    add("sample", "all", "repair groups", uniqueN(v$group_id)); add("sample", "all", "countries and territories", uniqueN(v$country))
+    add("sample", "powered", "older than 10 years (%)", 100 * v[power == "powered", mean(age > 10)])
+    facts <- rbindlist(facts)
+    facts[, cat(sprintf("  %-28s %-10s %-95s %10.2f\n", topic, power, quantity, value), sep = "")]
+    save_csv(facts, "step03_facts.csv")
+  }
+}
+
+# ---- Step 04: age limits and missing reasons ---------------------------------
+files04 <- c("step04_age_limits.csv", "step04_age_step.csv", "step04_same_age_checks.csv", "step04_reasons_missing.csv",
+             "step04_corrected_p.csv", "step04_facts.csv")
+if (all(file.exists(file.path(out, files04)))) {
+  cat("\n[18] step04 already done, skipped\n")
+} else {
+  todo4 <- function(name) {
+    if (file.exists(file.path(out, name))) { cat("  already done:", name, "\n"); return(FALSE) }
+    set.seed(SEED); TRUE
+  }
+  draw  <- function(G) tabulate(sample.int(G, G, TRUE), G)
+
+  # Age limits from 5 to 40 years
+  cat("\n[18] step04: age limits from 5 to 40 years\n")
+  LIM <- 5:40
+  if (todo4("step04_age_step.csv")) {
+    age_facts <- list(); lim_res <- list()
+    for (p in c("powered", "unpowered")) {
+      z <- v[power == p]
+      for (l in LIM) {
+        z[, o := as.integer(age > l)]
+        a <- est_A(z, "fixed", "o", "type")
+        b <- if (l >= 10) est_A(z[age <= 10 | age > l], "fixed", "o", "type") else NULL
+        lim_res[[length(lim_res) + 1]] <- data.table(power = p, limit = l, n_old = sum(z$o), gap = a$est, gap_lo = a$lo, gap_hi = a$hi,
+          gap_vs_10 = if (is.null(b)) NA else b$est, gap_vs_10_lo = if (is.null(b)) NA else b$lo, gap_vs_10_hi = if (is.null(b)) NA else b$hi)
+      }
+      tt <- code(z$type); K <- max(tt); m <- code(z$group_id); G <- max(m)
+      h  <- data.table(m = m, cell = pmin(z$age, 41L) * K + tt, y = z$fixed)[, .(n = .N, k = sum(y)), by = .(m, cell)]
+      u  <- sort(unique(h$cell)); h[, i := match(cell, u)]
+      fit <- function(w) {
+        s <- rowsum(cbind(w[h$m] * h$n, w[h$m] * h$k), h$i)
+        n <- k <- matrix(0, K, 42); n[u] <- s[, 1]; k[u] <- s[, 2]
+        for (j in 41:1) { n[, j] <- n[, j] + n[, j + 1]; k[, j] <- k[, j] + k[, j + 1] }
+        i <- n[, 1] > 0; o <- n[i, LIM + 2]; r <- k[i, LIM + 2]
+        num <- colSums(r - o * (k[i, 1] / n[i, 1])); den <- colSums(o - o^2 / n[i, 1])
+        list(gap = 100 * num / den, gain = num^2 / den)
+      }
+      f0 <- fit(rep(1, G)); best0 <- which.max(f0$gain)
+      bt <- replicate(N_BOOT, { f <- fit(draw(G)); b <- which.max(f$gain); c(LIM[b], f$gap[b] - f0$gap[b]) })
+      for (j in seq_along(LIM)) lim_res[[length(lim_res) - length(LIM) + j]][, fit_gain := f0$gain[j] / max(f0$gain)]
+      z[, age10 := age / 10]
+      s1 <- est_A(z, "fixed", c("over20", "age10"), "type"); s2 <- est_A(z, "fixed", c("over20", "age10"), c("type", "country_year", "group_id"))
+      add_a <- function(q, val, lo = NA, hi = NA) age_facts[[length(age_facts) + 1]] <<- data.table(power = p, quantity = q, value = val, lo = lo, hi = hi)
+      add_a("limit that fits best (years)", LIM[best0], quantile(bt[1, ], .025), quantile(bt[1, ], .975))
+      add_a("bootstrap samples with the best limit between 18 and 22 years (%)", 100 * mean(bt[1, ] >= 18 & bt[1, ] <= 22))
+      add_a("optimism from choosing the best limit (points)", mean(bt[2, ]))
+      add_a("20-year step, with a linear age trend in the same model", s1$est[1], s1$lo[1], s1$hi[1])
+      add_a("linear trend per 10 years, with the 20-year step in the same model", s1$est[2], s1$lo[2], s1$hi[2])
+      add_a("20-year step with trend, country-year and group effects", s2$est[1], s2$lo[1], s2$hi[1])
+      add_a("linear trend with step, country-year and group effects", s2$est[2], s2$lo[2], s2$hi[2])
+      cat(sprintf("  %-10s best limit %d years (%.0f to %.0f), 20-year step with trend %.1f (%.1f; %.1f)\n", p, LIM[best0],
+                  quantile(bt[1, ], .025), quantile(bt[1, ], .975), s1$est[1], s1$lo[1], s1$hi[1]))
+    }
+    lims <- rbindlist(lim_res); num <- setdiff(names(lims), c("power", "limit", "n_old")); lims[, (num) := lapply(.SD, round, 2), .SDcols = num]
+    save_csv(lims, "step04_age_limits.csv")
+    save_csv(rbindlist(age_facts)[, `:=`(value = round(value, 2), lo = round(lo, 2), hi = round(hi, 2))], "step04_age_step.csv")
+  }
+
+  # Items of the same age, further checks
+  cat("\n[19] step04: items of the same age\n")
+  if (todo4("step04_same_age_checks.csv")) {
+    u <- v[event_year >= 2017]; u[, later := as.integer(event_year >= 2023)]
+    u[, age_band := as.character(cut(age, c(-1, 5, 10, 20, 200), labels = c("0-5 years", "6-10 years", "11-20 years", "over 20 years")))]
+    versions <- list("2023 left out" = u[event_year != 2023], "2023 counted as later" = u)
+    both <- versions[[1]][, .(k = uniqueN(later)), by = group_id][k == 2, group_id]
+    versions[["2023 left out, groups active in both periods"]] <- versions[[1]][group_id %in% both]
+    sa <- rbindlist(lapply(names(versions), function(s) rbindlist(lapply(c("powered", "unpowered"), function(p)
+      rbindlist(lapply(c("0-5 years", "6-10 years", "11-20 years", "over 20 years"), function(a) {
+        q <- versions[[s]][power == p & age_band == a]
+        t <- est_A(q, "fixed", "later", "type"); f <- est_A(q, "fixed", "later", c("type", "group_id"))
+        data.table(version = s, power = p, age_band = a, n = nrow(q), n_later = sum(q$later), groups = uniqueN(q$group_id),
+                   A_type = t$est, A_type_lo = t$lo, A_type_hi = t$hi, A_group = f$est, A_group_lo = f$lo, A_group_hi = f$hi)
+      }))))))
+    num <- grep("^A_", names(sa), value = TRUE); sa[, (num) := lapply(.SD, round, 1), .SDcols = num]
+    print(sa[, .(version, power, age_band, A_type, A_group, A_group_lo, A_group_hi)])
+    save_csv(sa, "step04_same_age_checks.csv")
+  }
+
+  # Failures without a recorded reason
+  cat("\n[20] step04: unrecorded reasons for failure\n")
+  if (todo4("step04_reasons_missing.csv")) {
+    z <- v[power == "powered"]
+    kinds <- sort(unique(z[end_of_life == 1 & !is.na(reason), reason]))
+    z[, known_r := as.integer(end_of_life == 1 & !is.na(reason))]
+    m  <- code(z$group_id); G <- max(m); tt <- code(z$type)
+    c1 <- code(paste(z$provider, z$category, z$over20)); c2 <- code(paste(z$provider, z$over20))
+    hit <- sapply(kinds, function(r) as.numeric(z$known_r == 1 & z$reason == r)); hit[is.na(hit)] <- 0
+    share_rec <- function(w) {
+      s1 <- rowsum(w * cbind(z$known_r, z$end_of_life), c1); s2 <- rowsum(w * cbind(z$known_r, z$end_of_life), c2)
+      p1 <- ifelse(s1[, 1] >= 10, s1[, 1] / s1[, 2], NA)[c1]; p2 <- ifelse(s2[, 1] >= 10, s2[, 1] / s2[, 2], NA)[c2]
+      p <- ifelse(is.na(p1), p2, p1); p[is.na(p)] <- sum(w * z$known_r) / sum(w * z$end_of_life); p
+    }
+    same_type <- function(y, w) {
+      nt <- rowsum(w, tt)[, 1]; ot <- rowsum(w * z$over20, tt)[, 1]; keep <- nt > 0; ot <- ifelse(keep, ot / nt, 0)
+      x <- z$over20 - ot[tt]; 100 * colSums(w * x * y) / sum(w * x * z$over20)
+    }
+    one <- rep(1, nrow(z)); p <- share_rec(one); old <- z$over20 == 1
+    rec <- same_type(hit, one)
+    add_old <- same_type(hit * (1 / p - 1) * old, one)
+    add_new <- same_type(hit * (1 / p - 1) * !old, one)
+    boot <- replicate(N_BOOT, { w <- draw(G)[m]; q <- share_rec(w); same_type(hit / q, w) })
+    ci <- apply(boot, 1, quantile, c(.025, .975))
+    ks <- c(0.5, 1, 1.5, 2, 3)
+    miss <- data.table(reason = kinds, recorded_only = rec, gap = rec + add_old + add_new, gap_lo = ci[1, ], gap_hi = ci[2, ])
+    for (k in ks) miss[, paste0("k_", k) := rec + k * add_old + add_new]
+    miss[, k_zero := 1 - gap / add_old]
+    num <- setdiff(names(miss), "reason"); miss[, (num) := lapply(.SD, round, 2), .SDcols = num]
+    print(miss[])
+    save_csv(miss, "step04_reasons_missing.csv")
+  }
+
+  # Correction for multiple comparisons
+  cat("\n[21] step04: corrected p-values for age bands and production periods\n")
+  if (todo4("step04_corrected_p.csv")) {
+    band_labs <- c("0-2 years", "3-5 years", "6-10 years", "11-15 years", "16-20 years", "21-30 years", "31-40 years", "over 40 years")
+    v[, band := as.character(cut(age, c(-1, 2, 5, 10, 15, 20, 30, 40, 200), labels = band_labs))]
+    cp <- rbindlist(lapply(c("band", "period"), function(k) {
+      lv <- if (k == "band") band_labs[-1] else setdiff(labs, "2010-14"); d <- paste0("q", seq_along(lv))
+      r <- rbindlist(lapply(c("powered", "unpowered"), function(p) {
+        z <- v[power == p]; for (i in seq_along(lv)) z[, (d[i]) := as.integer(get(k) == lv[i])]
+        rbindlist(lapply(c("same type", "same type, country-year and group"), function(mod) {
+          e <- est_A(z, "fixed", d, if (mod == "same type") "type" else c("type", "country_year", "group_id"))
+          data.table(family = if (k == "band") "age bands" else "production periods", model = mod, power = p, item = lv, est = e$est, p = 2 * pnorm(-abs(e$est / e$se)))
+        }))
+      }))
+      r[, q_BH := p.adjust(p, "BH"), by = model]
+    }))
+    cp[, `:=`(est = round(est, 1), p = signif(p, 3), q_BH = signif(q_BH, 3))]
+    print(cp[model == "same type", .(family, power, item, est, p = sprintf("%.3g", p), q_BH = sprintf("%.3g", q_BH))])
+    save_csv(cp, "step04_corrected_p.csv")
+  }
+
+  # Single numbers
+  cat("\n[22] step04: single numbers\n")
+  if (todo4("step04_facts.csv")) {
+    fx <- list()
+    addf <- function(topic, power, quantity, value, lo = NA, hi = NA) fx[[length(fx) + 1]] <<-
+      data.table(topic = topic, power = power, quantity = quantity, value = value, lo = lo, hi = hi)
+    for (p in c("powered", "unpowered")) {
+      z <- v[power == p]
+      s <- z[, .(n = .N, o = sum(over20), k = sum(fixed)), by = type]
+      s[, w := o * (n - o) / n]
+      addf("comparable types", p, "types with older and newer items", s[w > 0, .N])
+      addf("comparable types", p, "older items in these types", s[w > 0, sum(o)]); addf("comparable types", p, "newer items in these types", s[w > 0, sum(n - o)])
+      addf("comparable types", p, "items that are the only one of their type (%)", 100 * s[n == 1, .N] / nrow(z))
+      addf("comparable types", p, "effective number of types (weights)", s[, sum(w)^2 / sum(w^2)])
+      addf("comparable types", p, "share of the ten largest weights (%)", 100 * sum(sort(s$w, decreasing = TRUE)[1:10]) / sum(s$w))
+      e <- est_A(z[type %in% s[n > 1, type]], "fixed", "over20", "type"); addf("comparable types", p, "gap without types that occur once", e$est, e$lo, e$hi)
+      b <- est_A(z, "fixed", "over20", "type")$est / 100
+      z[s, on = "type", fit := i.k / i.n + b * (over20 - i.o / i.n)]
+      addf("linear model", p, "fitted values below 0 or above 1 (%)", 100 * mean(z$fit < 0 | z$fit > 1))
+      z[, `:=`(label_only = tolower(trimws(sub(paste0("^(", paste(unique(raw$data_provider), collapse = "|"), ") "), "", type))))]
+      for (d in list(c("same label, any organisation", "label_only"), c("harmonised category, any organisation", "category"), c("harmonised category within organisation", "broad"))) {
+        e <- est_A(z, "fixed", "over20", d[2]); addf("product-type definition", p, d[1], e$est, e$lo, e$hi)
+      }
+      z[raw, on = "id_row", br := clean_brand(i.brand)]
+      for (k in 0:1) { e <- est_A(z[is.na(br) == (k == 0)], "fixed", "over20", "type"); addf("brand", p, if (k) "gap, brand known" else "gap, brand not known", e$est, e$lo, e$hi) }
+      addf("brand", p, "older items with a known brand (%)", 100 * z[over20 == 1, mean(!is.na(br))]); addf("brand", p, "newer items with a known brand (%)", 100 * z[over20 == 0, mean(!is.na(br))])
+      kk <- known[power == p]; kk <- kk[provider %in% kk[has_year == TRUE, unique(provider)]]
+      gl <- unique(kk$group_id); G <- length(gl); cl <- kk[, paste(provider, category, status, event_year)]; cu <- unique(cl)
+      hk <- data.table(m = match(kk$group_id, gl), c = match(cl, cu), y = as.integer(kk$has_year))[, .(n = .N, y = sum(y)), by = .(m, c)]
+      mz <- match(z$group_id, gl); cz <- match(z[, paste(provider, category, status, event_year)], cu); tt <- code(z$type)
+      yr <- function(w) {
+        s <- rowsum(w[hk$m] * cbind(hk$y, hk$n), hk$c); pz <- numeric(length(cu)); pz[as.integer(rownames(s))] <- s[, 1] / s[, 2]
+        g <- w[mz]; q <- 1 / pz[cz]; q[g == 0] <- NA
+        q <- pmin(q, quantile(rep(q, 1)[g > 0], .99, na.rm = TRUE)); q[is.na(q)] <- 0; q <- q * g
+        nt <- rowsum(q, tt)[, 1]; sapply(c("over20", "pre1980"), function(x) { ot <- rowsum(q * z[[x]], tt)[, 1]; ot <- ifelse(nt > 0, ot / nt, 0)
+          d <- z[[x]] - ot[tt]; 100 * sum(q * d * z$fixed) / sum(q * d * z[[x]]) })
+      }
+      set.seed(SEED); pt <- yr(rep(1, G)); bt <- replicate(N_BOOT, yr(draw(G))); ci <- apply(bt, 1, quantile, c(.025, .975))
+      for (x in 1:2) addf("missing years", p, paste0("weighted gap, weights estimated again in each bootstrap sample, ", c("over20", "pre1980")[x]), pt[x], ci[1, x], ci[2, x])
+    }
+    z  <- v[power == "powered"]; ok <- z[, .(o = sum(over20), n = sum(1 - over20)), by = category][o >= 100 & n >= 100, category]
+    z  <- z[category %in% ok]; tc <- code(paste(z$type, z$category)); cc <- match(z$category, ok); nt <- rowsum(rep(1, nrow(z)), tc)[, 1]
+    x  <- z$over20 - (rowsum(z$over20, tc)[, 1] / nt)[tc]; y <- z$fixed - (rowsum(z$fixed, tc)[, 1] / nt)[tc]
+    A  <- rowsum(x * x, cc)[, 1]; b <- rowsum(x * y, cc)[, 1] / A
+    sc <- matrix(0, max(code(z$group_id)), length(ok)); s <- rowsum(x * (y - x * b[cc]), (cc - 1) * nrow(sc) + code(z$group_id)); sc[as.integer(rownames(s))] <- s
+    V  <- crossprod(sc) / outer(A, A) * nrow(sc) / (nrow(sc) - 1)
+    R  <- cbind(1, -diag(length(ok) - 1)); d <- R %*% b; W <- as.numeric(t(d) %*% solve(R %*% V %*% t(R)) %*% d); q <- length(ok) - 1
+    addf("differences between products", "powered", "joint test clustered by repair group: F", W / q); addf("differences between products", "powered", "joint test: degrees of freedom 1", q)
+    addf("differences between products", "powered", "joint test: degrees of freedom 2", nrow(sc) - 1); addf("differences between products", "powered", "joint test: p-value", pf(W / q, q, nrow(sc) - 1, lower.tail = FALSE))
+    addf("differences between products", "powered", "median absolute correlation between categories", median(abs(cov2cor(V)[upper.tri(V)])))
+    fx <- rbindlist(fx, fill = TRUE); num <- c("value", "lo", "hi"); fx[, (num) := lapply(.SD, function(i) ifelse(abs(i) < 0.001 & i != 0, signif(i, 2), round(i, 2))), .SDcols = num]
+    fx[, cat(sprintf("  %-28s %-10s %-85s %10s  %s\n", topic, power, quantity, ifelse(abs(value) >= 1000, sprintf("%.0f", value), sprintf("%.4g", value)), ifelse(is.na(lo), "", sprintf("(%.4g; %.4g)", lo, hi))), sep = "")]
+    save_csv(fx, "step04_facts.csv")
+  }
+}
+
+# ---- Step 05: checks of the age limit, recording of the year -----------------
+round2 <- function(d, skip) { num <- setdiff(names(d), skip); d[, (num) := lapply(.SD, round, 2), .SDcols = num]; d }
+LIMITS <- 5:40
+limit_fit <- function(z, a = z$age) {
+  tt <- code(z$type); K <- max(tt); m <- code(z$group_id)
+  h  <- data.table(m = m, cell = pmin(pmax(a, 0L), 41L) * K + tt, y = z$fixed)[, .(n = .N, k = sum(y)), by = .(m, cell)]
+  u  <- sort(unique(h$cell)); h[, i := match(cell, u)]
+  list(G = max(m), fit = function(w) {
+    s <- rowsum(cbind(w[h$m] * h$n, w[h$m] * h$k), h$i); n <- k <- matrix(0, K, 42); n[u] <- s[, 1]; k[u] <- s[, 2]
+    for (j in 41:1) { n[, j] <- n[, j] + n[, j + 1]; k[, j] <- k[, j] + k[, j + 1] }
+    i <- n[, 1] > 0; o <- n[i, LIMITS + 2]; r <- k[i, LIMITS + 2]
+    num <- colSums(r - o * (k[i, 1] / n[i, 1])); den <- colSums(o - o^2 / n[i, 1])
+    list(gap = 100 * num / den, gain = num^2 / den) })
+}
+files05 <- c("step05_age_limit_checks.csv", "step05_year_recording.csv", "step05_top_types.csv", "step05_facts.csv")
+if (all(file.exists(file.path(out, files05)))) {
+  cat("\n[23] step05 already done, skipped\n")
+} else {
+  todo5 <- function(name) {
+    if (file.exists(file.path(out, name))) { cat("  already done:", name, "\n"); return(FALSE) }
+    set.seed(SEED); TRUE
+  }
+
+  # Checks of the 20-year limit
+  cat("\n[23] step05: checks of the 20-year limit\n")
+  if (todo5("step05_age_limit_checks.csv")) {
+    z <- v[power == "powered"]; j20 <- match(20, LIMITS); res <- list()
+    add_l <- function(part, version, n, best, share = NA, gap = NA, lo = NA, hi = NA) res[[length(res) + 1]] <<-
+      data.table(part = part, version = version, n = n, best_limit = best, share_18_22 = share, gap = gap, lo = lo, hi = hi)
+    L <- limit_fit(z)
+    half <- replicate(N_BOOT, { g <- sample(rep(0:1, length.out = L$G)); b <- which.max(L$fit(g)$gain); f <- L$fit(1 - g)$gap; c(LIMITS[b], f[b], f[j20]) })
+    add_l("random halves of the repair groups", "limit found in one half, difference in the other half", nrow(z), median(half[1, ]), 100 * mean(half[1, ] >= 18 & half[1, ] <= 22),
+          mean(half[2, ]), quantile(half[2, ], .025), quantile(half[2, ], .975))
+    add_l("random halves of the repair groups", "20-year limit, difference in the other half", nrow(z), 20, NA, mean(half[3, ]), quantile(half[3, ], .025), quantile(half[3, ], .975))
+    parts <- list("Repair Cafe International" = z$provider == "Repair Cafe International", "other organisations" = z$provider != "Repair Cafe International",
+                  "events until 2023" = z$event_year <= 2023, "events since 2024" = z$event_year >= 2024)
+    for (k in list(c(1, 2), c(2, 1), c(3, 4), c(4, 3))) {
+      a <- z[parts[[k[1]]]]; b <- z[parts[[k[2]]]]; f <- limit_fit(a); best <- LIMITS[which.max(f$fit(rep(1, f$G))$gain)]
+      b[, o := as.integer(age > best)]; e <- est_A(b, "fixed", "o", "type")
+      add_l("separate parts of the data", paste("limit found in:", names(parts)[k[1]], "| difference in:", names(parts)[k[2]]), nrow(b), best, NA, e$est, e$lo, e$hi)
+      e <- est_A(b, "fixed", "over20", "type"); add_l("separate parts of the data", paste("20-year limit, difference in:", names(parts)[k[2]]), nrow(b), 20, NA, e$est, e$lo, e$hi)
+    }
+    for (k in list(list("all items", TRUE), list("production years ending in 0 or 5 dropped", z$made %% 5 != 0), list("ages 5, 10, 15, ... dropped", z$age == 0 | z$age %% 5 != 0),
+                   list("both dropped", z$made %% 5 != 0 & (z$age == 0 | z$age %% 5 != 0)))) {
+      q <- z[k[[2]]]; f <- limit_fit(q); b <- replicate(N_BOOT, LIMITS[which.max(f$fit(tabulate(sample.int(f$G, f$G, TRUE), f$G))$gain)])
+      e <- est_A(q, "fixed", "over20", "type")
+      add_l("rounding", k[[1]], nrow(q), LIMITS[which.max(f$fit(rep(1, f$G))$gain)], 100 * mean(b >= 18 & b <= 22), e$est, e$lo, e$hi)
+    }
+    is_round <- z$made %% 5 == 0 | (z$age > 0 & z$age %% 5 == 0)
+    for (k in 1:2) {
+      s <- replicate(N_BOOT, { sh <- sample(-2:2, nrow(z), TRUE); if (k == 1) sh[!is_round] <- 0L
+        f <- limit_fit(z, z$age + sh); r <- f$fit(rep(1, f$G)); c(LIMITS[which.max(r$gain)], r$gap[j20]) })
+      add_l("rounding", c("random error of up to 2 years added to rounded items", "random error of up to 2 years added to all items")[k], nrow(z), median(s[1, ]),
+            100 * mean(s[1, ] >= 18 & s[1, ] <= 22), mean(s[2, ]), quantile(s[2, ], .025), quantile(s[2, ], .975))
+    }
+    res <- round2(rbindlist(res), c("part", "version", "n")); print(res[, .(version, best_limit, share_18_22, gap, lo, hi)])
+    save_csv(res, "step05_age_limit_checks.csv")
+  }
+
+  # Recording of the production year
+  cat("\n[24] step05: recording of the production year\n")
+  if (todo5("step05_year_recording.csv")) {
+    rl <- c("below 20%", "20-39%", "40-59%", "60-79%", "80% or more")
+    yr <- rbindlist(lapply(c("powered", "unpowered"), function(p) {
+      z <- v[power == p]; z[, rate := cut(g_year, c(0, .2, .4, .6, .8, 1.01), labels = rl, right = FALSE)]
+      d <- paste0("r", 1:4); for (i in 1:4) z[, (d[i]) := as.integer(rate == rl[i])]
+      e <- est_A(z, "over20", d, "type")
+      r <- rbindlist(lapply(rl, function(k) { q <- z[rate == k]; g <- est_A(q, "fixed", "over20", "type")
+        data.table(power = p, recording_rate = k, groups = uniqueN(q$group_id), n = nrow(q), over20_pct = 100 * mean(q$over20), gap = g$est, gap_lo = g$lo, gap_hi = g$hi) }))
+      r[1:4, `:=`(share_diff = e$est, share_lo = e$lo, share_hi = e$hi)]
+      z[, `:=`(i1 = over20 * (1 - g_year), m1 = 1 - g_year)]
+      t <- est_A(z, "fixed", c("over20", "i1", "m1"), "type")
+      s <- est_A(z, "over20", "m1", "type")
+      rbind(r, data.table(power = p, recording_rate = c("difference at a recording rate of 100% (linear)", "change of the difference per 10 points lower rate"), gap = c(t$est[1], t$est[2] / 10),
+                          gap_lo = c(t$lo[1], t$lo[2] / 10), gap_hi = c(t$hi[1], t$hi[2] / 10), share_diff = c(NA, s$est / 10), share_lo = c(NA, s$lo / 10), share_hi = c(NA, s$hi / 10)), fill = TRUE)
+    }))
+    round2(yr, c("power", "recording_rate", "groups", "n")); print(yr[])
+    save_csv(yr, "step05_year_recording.csv")
+  }
+
+  # Product types with the largest weights
+  cat("\n[25] step05: product types with the largest weights\n")
+  top_all <- rbindlist(lapply(c("powered", "unpowered"), function(p) {
+    s <- v[power == p, .(category = category[1], n = .N, n_old = sum(over20), fixed_old = 100 * mean(fixed[over20 == 1]), fixed_new = 100 * mean(fixed[over20 == 0]), k = sum(fixed), ko = sum(fixed * over20)), by = type]
+    s <- s[n_old > 0 & n_old < n]; s[, `:=`(w = n_old * (n - n_old) / n, num = ko - n_old * k / n)]
+    s[, `:=`(power = p, weight_pct = 100 * w / sum(w), gap_without = 100 * (sum(num) - num) / (sum(w) - w))]
+    s[order(-w)]
+  }))
+  if (todo5("step05_top_types.csv")) {
+    tt <- top_all[, head(.SD, 10), by = power][, .(power, type, category, n, n_old, fixed_old, fixed_new, weight_pct, gap_without)]
+    round2(tt, c("power", "type", "category", "n", "n_old")); print(tt[]); save_csv(tt, "step05_top_types.csv")
+  }
+
+  # Single numbers
+  cat("\n[26] step05: single numbers\n")
+  if (todo5("step05_facts.csv")) {
+    fy <- list()
+    addy <- function(topic, power, quantity, value, lo = NA, hi = NA) fy[[length(fy) + 1]] <<- data.table(topic = topic, power = power, quantity = quantity, value = value, lo = lo, hi = hi)
+    # Logistic model
+    fe_logit <- function(n0, k0, n1, k1) {
+      i <- n0 > 0 & n1 > 0; N1 <- sum(n1[i]); N0 <- sum(n0[i])
+      j <- i & (k0 + k1) > 0 & (k0 + k1) < n0 + n1; n0 <- n0[j]; k0 <- k0[j]; n1 <- n1[j]; k1 <- k1[j]
+      a <- qlogis(pmin(pmax((k0 + k1) / (n0 + n1), .02), .98)); b <- 0
+      for (r in 1:200) {
+        p0 <- plogis(a); p1 <- plogis(a + b); v0 <- n0 * p0 * (1 - p0); v1 <- n1 * p1 * (1 - p1); ga <- k0 + k1 - n0 * p0 - n1 * p1; gb <- sum(k1 - n1 * p1)
+        db <- (gb - sum(v1 * ga / (v0 + v1))) / sum(v0 * v1 / (v0 + v1)); da <- (ga - v1 * db) / (v0 + v1)
+        a <- pmin(pmax(a + pmin(pmax(da, -2), 2), -15), 15); b <- b + pmin(pmax(db, -1), 1); if (abs(db) < 1e-9 && max(abs(da)) < 1e-7) break
+      }
+      d <- plogis(a + b) - plogis(a); c(exp(b), 100 * sum(n1 * d) / N1, 100 * (sum(n1 * d) + sum(n0 * d)) / (N1 + N0))
+    }
+    for (p in c("powered", "unpowered")) for (x in c("over20", "pre1980")) {
+      z <- v[power == p]; h <- data.table(m = code(z$group_id), t = code(z$type), e = z[[x]], b = z$fixed)[, .(n = .N, k = sum(b)), by = .(m, t, e)]
+      G <- max(h$m); K <- max(h$t); cell <- factor((h$t - 1) * 2 + h$e + 1, levels = seq_len(2 * K))
+      calc <- function(w) { s <- rowsum(cbind(w[h$m] * h$n, w[h$m] * h$k), as.integer(cell)); o <- matrix(0, 2 * K, 2); o[as.integer(rownames(s)), ] <- s
+        u <- seq(1, 2 * K, 2); fe_logit(o[u, 1], o[u, 2], o[u + 1, 1], o[u + 1, 2]) }
+      pt <- calc(rep(1, G)); ci <- apply(replicate(N_BOOT, calc(tabulate(sample.int(G, G, TRUE), G))), 1, quantile, c(.025, .975), na.rm = TRUE)
+      for (i in 1:3) addy("logistic model", p, paste0(c("odds ratio, ", "average difference for older items (points), ", "average difference for all items (points), ")[i], x), pt[i], ci[1, i], ci[2, i])
+    }
+    z <- v[power == "powered"]; few <- z[, .(o = sum(over20)), by = category][o < 100, category]
+    ict <- c("Laptop", "Desktop computer", "Tablet", "Mobile", "Printer/scanner", "PC accessory", "Flat screen")
+    for (k in list(list("the 12 categories with fewer than 100 older items", few), list("computers, phones, printers and screens", ict), list("all other categories", setdiff(unique(z$category), few)))) {
+      q <- z[category %in% k[[2]]]; e <- est_A(q, "fixed", "over20", "type"); r <- est_A(q, "fixed", "over20")
+      addy("few older items", "powered", paste("items,", k[[1]]), nrow(q)); addy("few older items", "powered", paste("older items,", k[[1]]), sum(q$over20))
+      addy("few older items", "powered", paste("fixed (%),", k[[1]]), 100 * mean(q$fixed)); addy("few older items", "powered", paste("raw gap,", k[[1]]), r$est, r$lo, r$hi)
+      addy("few older items", "powered", paste("same-type gap,", k[[1]]), e$est, e$lo, e$hi)
+    }
+    for (m in c(50, 100, 200)) {
+      r <- rbindlist(lapply(unique(v$category), function(k) { q <- v[category == k]; if (min(sum(q$over20), sum(1 - q$over20)) < m) return(NULL); e <- est_A(q, "fixed", "over20", "type"); data.table(est = e$est, p = 2 * pnorm(-abs(e$est / e$se))) }))
+      r[, q := p.adjust(p, "BH")]; addy("minimum number of items", "all", paste("categories compared, minimum", m), nrow(r))
+      addy("minimum number of items", "all", paste("older items clearly better, minimum", m), r[q < .05 & est > 0, .N]); addy("minimum number of items", "all", paste("older items clearly worse, minimum", m), r[q < .05 & est < 0, .N])
+    }
+    bb <- sapply(1:5, function(i) { set.seed(SEED + i); est_B(v[power == "powered"], "fixed", "over20")[c(2, 3, 5, 6)] }); set.seed(SEED)
+    q <- c("within types, lower limit", "within types, upper limit", "product mix, lower limit", "product mix, upper limit")
+    for (i in 1:4) addy("bootstrap with five other seeds", "powered", q[i], mean(bb[i, ]), min(bb[i, ]), max(bb[i, ]))
+    for (p in c("powered", "unpowered")) { s <- top_all[power == p]
+      addy("one product type left out", p, "same-type gap, lowest and highest", 100 * sum(s$num) / sum(s$w), min(s$gap_without), max(s$gap_without)); addy("one product type left out", p, "largest weight of one type (%)", max(s$weight_pct)) }
+    bp5 <- fread(file.path(out, "step00_by_product.csv"), encoding = "UTF-8")[power == "unpowered"]; w <- 1 / bp5$se^2; Q <- sum(w * (bp5$diff - sum(w * bp5$diff) / sum(w))^2)
+    addy("differences between products", "unpowered", "Cochran Q", Q); addy("differences between products", "unpowered", "degrees of freedom", nrow(bp5) - 1)
+    addy("differences between products", "unpowered", "p-value", pchisq(Q, nrow(bp5) - 1, lower.tail = FALSE)); addy("differences between products", "unpowered", "I2 (%)", 100 * max(0, 1 - (nrow(bp5) - 1) / Q))
+    fy <- rbindlist(fy); fy[, `:=`(value = signif(value, 5), lo = signif(lo, 5), hi = signif(hi, 5))]
+    fy[, cat(sprintf("  %-32s %-10s %-75s %10s  %s\n", topic, power, quantity, ifelse(abs(value) >= 1000, sprintf("%.0f", value), sprintf("%.4g", value)), ifelse(is.na(lo), "", sprintf("(%.4g; %.4g)", lo, hi))), sep = "")]
+    save_csv(fy, "step05_facts.csv")
+  }
+}
+
+# ---- Step 06: groups that record the year, same-group comparison -------------
+files06 <- c("step06_recording_groups.csv", "step06_recording_trend.csv", "step06_checks.csv", "step06_facts.csv")
+if (all(file.exists(file.path(out, files06)))) {
+  cat("\n[27] step06 already done, skipped\n")
+} else {
+  set.seed(SEED)
+  row_c <- function(topic, power, check, n, e) data.table(topic = topic, power = power, check = check, n = n, est = e$est[1], lo = e$lo[1], hi = e$hi[1])
+  big_c <- c("GBR", "NLD", "BEL", "DEU", "NZL", "FRA")
+
+  # Groups that record the year for most items
+  cat("\n[27] step06: groups that record the production year for most items\n")
+  sets <- list("all groups" = function(z) rep(TRUE, nrow(z)), "year recorded for less than 80% of items" = function(z) z$g_year < .8,
+               "year recorded for 80% or more" = function(z) z$g_year >= .8, "year recorded for 90% or more" = function(z) z$g_year >= .9)
+  rg <- rbindlist(lapply(c("powered", "unpowered"), function(p) rbindlist(lapply(names(sets), function(s) {
+    z <- v[power == p]; z <- z[sets[[s]](z)]
+    d <- data.table(power = p, groups_set = s, n = nrow(z), groups = uniqueN(z$group_id), median_age = median(z$age), over20_pct = 100 * mean(z$over20), fixed_pct = 100 * mean(z$fixed),
+                    year_ends_0_5_pct = 100 * mean(z$made %% 5 == 0), age_ends_0_5_pct = 100 * mean(z$age[z$age > 2] %% 5 == 0), since2024_pct = 100 * mean(z$event_year >= 2024), restart_pct = 100 * mean(z$provider == "The Restart Project"), rci_pct = 100 * mean(z$provider == "Repair Cafe International"),
+                    anstiftung_pct = 100 * mean(z$provider == "anstiftung"))
+    for (k in big_c) d[, (paste0(tolower(k), "_pct")) := 100 * mean(z$country == k)]
+    for (x in c("over20", "pre1980")) {
+      e <- list(raw = est_A(z, "fixed", x), type = est_A(z, "fixed", x, "type"), full = est_A(z, "fixed", x, c("type", "country_year", "group_id")))
+      d[, (paste0(x, "_n_old")) := sum(z[[x]])]; d[, (paste0(x, "_old_pct")) := 100 * mean(z$fixed[z[[x]] == 1])]; d[, (paste0(x, "_new_pct")) := 100 * mean(z$fixed[z[[x]] == 0])]
+      for (m in names(e)) d[, (paste(x, m, c("est", "lo", "hi"), sep = "_")) := as.list(unlist(e[[m]][, .(est, lo, hi)]))]
+    }
+    d
+  }))))
+  round2(rg, c("power", "groups_set", "n", "groups", "over20_n_old", "pre1980_n_old"))
+  print(rg[, .(power, groups_set, n, groups, over20_pct, over20_raw_est, over20_type_est, over20_type_lo, over20_type_hi, over20_full_est, over20_full_lo, over20_full_hi)])
+  save_csv(rg, "step06_recording_groups.csv")
+
+  # Difference by recording rate
+  cat("\n[28] step06: recording rate and the difference between older and newer items\n")
+  tr <- rbindlist(lapply(c("powered", "unpowered"), function(p) {
+    z <- v[power == p]; z[, `:=`(i1 = over20 * (1 - g_year), m1 = 1 - g_year, ctry = fifelse(country %in% big_c, country, "other"))]
+    z[, prov := fifelse(provider %in% c("The Restart Project", "Repair Cafe International", "anstiftung"), provider, "other")]
+    by_x <- function(col) {
+      k <- z[, .(o = sum(over20), m = sum(1 - over20)), by = col][o >= 30 & m >= 30][[col]]; k <- sort(k)[-1]
+      nm <- paste0(col, "_", seq_along(k)); for (i in seq_along(k)) z[, (nm[i]) := over20 * as.integer(get(col) == k[i])]; nm }
+    s <- list("type effects only" = NULL, "difference also by organisation" = by_x("prov"), "difference also by country" = by_x("ctry"), "difference also by product category" = by_x("category"))
+    s[["difference also by organisation, country and product category"]] <- unlist(s, use.names = FALSE)
+    rbindlist(lapply(names(s), function(k) { e <- est_A(z, "fixed", c("i1", "over20", "m1", s[[k]]), "type")
+      data.table(power = p, model = k, per_10_points_lower = e$est[1] / 10, lo = e$lo[1] / 10, hi = e$hi[1] / 10) }))
+  }))
+  for (m in 0:1) { z <- v[power == "powered"]; z <- z[as.integer(made %% 5 == 0 | (age > 0 & age %% 5 == 0)) == m]; z[, `:=`(i1 = over20 * (1 - g_year), m1 = 1 - g_year)]
+    e <- est_A(z, "fixed", c("i1", "over20", "m1"), "type")
+    tr <- rbind(tr, data.table(power = "powered", model = c("type effects only, neither year nor age rounded", "type effects only, year or age rounded")[m + 1], per_10_points_lower = e$est[1] / 10, lo = e$lo[1] / 10, hi = e$hi[1] / 10)) }
+  round2(tr, c("power", "model")); print(tr[]); save_csv(tr, "step06_recording_trend.csv")
+
+  # Further checks
+  cat("\n[29] step06: further checks\n")
+  ck <- list(); addc <- function(...) ck[[length(ck) + 1]] <<- row_c(...)
+  z <- v[power == "powered"]; z[, from20 := as.integer(age >= 20)]
+  addc("age limit", "powered", "older than 20 years (main)", nrow(z), est_A(z, "fixed", "over20", "type"))
+  addc("age limit", "powered", "20 years and older", nrow(z), est_A(z, "fixed", "from20", "type"))
+  addc("age limit", "powered", "items exactly 20 years old dropped", z[age != 20, .N], est_A(z[age != 20], "fixed", "over20", "type"))
+  z[, `:=`(ry = made %% 5 == 0, ra = age > 0 & age %% 5 == 0)]; z[, rnd := as.integer(ry | ra)]; z[, old_rnd := over20 * rnd]
+  for (k in 1:2) { q <- z[if (k == 1) g_year >= .8 else g_year < .8]; l <- c("year recorded for 80% or more: ", "year recorded for less than 80%: ")[k]
+    parts <- list("all items" = rep(TRUE, nrow(q)), "production year not ending in 0 or 5" = !q$ry, "age not divisible by 5" = !q$ra, "neither year nor age rounded" = q$rnd == 0, "year or age rounded" = q$rnd == 1)
+    for (m in names(parts)) addc("rounded years and ages", "powered", paste0(l, m), sum(parts[[m]]), est_A(q[parts[[m]]], "fixed", "over20", "type"))
+    addc("rounded years and ages", "powered", paste0(l, "rounded minus not rounded items"), nrow(q), est_A(q, "fixed", c("old_rnd", "over20", "rnd"), "type")) }
+  for (g in c("The Restart Project", "Repair Cafe International")) for (m in 0:1)
+    addc("rounded years and ages", "powered", paste0("year recorded for 80% or more, ", g, ": ", c("neither year nor age rounded", "year or age rounded")[m + 1]), z[g_year >= .8 & provider == g & rnd == m, .N], est_A(z[g_year >= .8 & provider == g & rnd == m], "fixed", "over20", "type"))
+  for (p in c("powered", "unpowered")) for (x in c("over20", "pre1980")) {
+    q <- v[power == p]; q[, tg := paste(type, group_id)]; q[, cg := paste(category, group_id)]
+    ok <- q[, .N, by = c("tg", x)][, .N, by = tg][N == 2, tg]
+    addc("same type in the same group", p, x, q[tg %in% ok, .N], est_A(q, "fixed", x, "tg"))
+    addc("same category in the same group", p, x, q[, .N], est_A(q, "fixed", x, "cg"))
+  }
+  # Mantel-Haenszel odds ratio, stratified by type and group
+  mh <- function(q, x) { h <- q[, .(a = sum(fixed * get(x)), n1 = sum(get(x)), b = sum(fixed * (1 - get(x))), n0 = sum(1 - get(x))), by = tg][n1 > 0 & n0 > 0]; h[, sum(a * (n0 - b) / (n1 + n0)) / sum(b * (n1 - a) / (n1 + n0))] }
+  for (p in c("powered", "unpowered")) {
+    q <- v[power == p]; q[, tg := paste(type, group_id)]; g <- split(seq_len(nrow(q)), q$group_id)
+    h <- q[, .(a = sum(fixed * over20), n1 = sum(over20), b = sum(fixed * (1 - over20)), n0 = sum(1 - over20)), by = .(tg, group_id)][n1 > 0 & n0 > 0]
+    h[, `:=`(u = a * (n0 - b) / (n1 + n0), w = b * (n1 - a) / (n1 + n0))]; s <- h[, .(u = sum(u), w = sum(w)), by = group_id]
+    bs <- replicate(N_BOOT, { i <- sample.int(nrow(s), nrow(s), TRUE); sum(s$u[i]) / sum(s$w[i]) })
+    addc("same type in the same group, odds ratio", p, "over20", h[, sum(n1 + n0)], data.table(est = mh(q, "over20"), lo = quantile(bs, .025), hi = quantile(bs, .975)))
+  }
+  z[, eol_known := as.integer(end_of_life == 1 & !is.na(reason))]
+  z[, `:=`(m1 = sum(eol_known), p1 = sum(eol_known) / sum(end_of_life)), by = .(provider, category, over20)]
+  z[, `:=`(m2 = sum(eol_known), p2 = sum(eol_known) / sum(end_of_life)), by = .(provider, over20)]
+  z[, p_rec := fcase(m1 >= 10, p1, m2 >= 10, p2, default = NA_real_)]; z[is.na(p_rec), p_rec := z[, sum(eol_known) / sum(end_of_life)]]
+  rs <- rbindlist(lapply(sort(unique(z[eol_known == 1, reason])), function(r) {
+    z[, y := as.integer(eol_known == 1 & reason == r) / p_rec]; f <- z[eol_known == 1]; f[, y := as.integer(reason == r)]
+    e1 <- est_A(f, "y", "over20", "type"); e2 <- est_A(z, "y", "over20", "type")
+    rbind(data.table(topic = "reasons, share of failed items", power = "powered", check = r, n = nrow(f), e1), data.table(topic = "reasons, per 100 items", power = "powered", check = r, n = nrow(z), e2))
+  }))
+  rs[, p := 2 * pnorm(-abs(est / se))]; rs[, q_BH := p.adjust(p, "BH")]
+  ck <- rbind(rbindlist(ck), rs[, .(topic, power, check, n, est, lo, hi, p, q_BH)], fill = TRUE)
+  for (p in c("powered", "unpowered")) {
+    k <- known[power == p]; k[, `:=`(fixed = as.integer(status == "Fixed"), nofirm = as.integer(provider %in% c("Repair Cafe Denmark", "Repair Cafe Wales", "Repair Cafe Toronto")), noyear = as.integer(!has_year))]
+    a <- k[nofirm == 0]
+    ck <- rbind(ck, row_c("success, organisations that never supply the year minus others", p, "raw", nrow(k), est_A(k, "fixed", "nofirm")),
+                row_c("success, organisations that never supply the year minus others", p, "same product category", nrow(k), est_A(k, "fixed", "nofirm", "category")),
+                row_c("success, records without a year minus records with a year", p, "same product category", nrow(a), est_A(a, "fixed", "noyear", "category")), fill = TRUE)
+  }
+  q <- v[category == "Coffee maker"]
+  for (y in c("fixed", "repairable", "end_of_life")) ck <- rbind(ck, row_c("coffee makers", "powered", y, nrow(q), est_A(q, y, "over20", "type")), fill = TRUE)
+  ck[, `:=`(est = round(est, 3), lo = round(lo, 3), hi = round(hi, 3), p = signif(p, 3), q_BH = signif(q_BH, 3))]
+  print(ck[]); save_csv(ck, "step06_checks.csv")
+
+  # Single numbers
+  cat("\n[30] step06: single numbers\n")
+  fz <- list(); addz <- function(topic, power, quantity, value, text = "") fz[[length(fz) + 1]] <<- data.table(topic = topic, power = power, quantity = quantity, value = as.numeric(value), text = as.character(text))
+  z <- v[power == "powered"]
+  for (a in 18:22) addz("items by age", "powered", paste("exactly", a, "years old"), z[age == a, .N])
+  L <- limit_fit(z); fit <- L$fit(rep(1, L$G)); nt <- z[, .N, by = type]; tt <- code(z$type)
+  xo <- z$over20 - (rowsum(z$over20, tt)[, 1] / tabulate(tt))[tt]; yo <- z$fixed - (rowsum(z$fixed, tt)[, 1] / tabulate(tt))[tt]
+  b <- sum(xo * yo) / sum(xo^2); u <- yo - b * xo; s2 <- sum(u^2) / (nrow(z) - nrow(nt)); eta <- sum(rowsum(xo * u, code(z$group_id))^2) / (s2 * sum(xo^2))
+  lr <- (max(fit$gain) - fit$gain) / (s2 * eta)
+  for (i in which(LIMITS %in% 15:30)) addz("age limit, distance from the best limit (likelihood ratio, 95% limit 7.35)", "powered", paste("limit", LIMITS[i]), lr[i])
+  addz("age limit", "powered", "limits not rejected at 95%", sum(lr <= 7.35), paste(LIMITS[lr <= 7.35], collapse = " ")); addz("age limit", "powered", "variance factor for repair groups", eta)
+  for (p in c("powered", "unpowered")) {
+    k <- known[power == p & !provider %in% c("Repair Cafe Denmark", "Repair Cafe Wales", "Repair Cafe Toronto")]
+    s <- k[, .(w = sum(has_year), n = sum(!has_year)), by = category][, `:=`(w = 100 * w / sum(w), n = 100 * n / sum(n))][order(-abs(w - n))]
+    addz("records with and without a year", p, "share of items that would have to change category (%)", s[, sum(abs(w - n)) / 2])
+    for (i in 1:3) addz("records with and without a year", p, paste("largest difference", i, "(points, with minus without)"), s[i, w - n], s$category[i])
+    for (y in 2017:2026) addz("year recorded (%), by event year", p, y, k[event_year == y, 100 * mean(has_year)])
+    addz("events", p, "first event year", v[power == p, min(event_year)]); addz("events", p, "last event year", v[power == p, max(event_year)])
+    addz("exact copies", p, "records", v[power == p, sum(copy)]); addz("exact copies", p, "share (%)", v[power == p, 100 * mean(copy)])
+    s <- v[power == p, .(o = sum(over20), m = sum(1 - over20)), by = type]; addz("types without a counterpart", p, "newer items among the items left out (%)", s[o == 0 | m == 0, 100 * sum(m) / sum(o + m)])
+  }
+  addz("software", "all", "R version", NA, paste(R.version$major, R.version$minor, sep = "."))
+  fz <- rbindlist(fz); fz[, value := signif(value, 5)]; print(fz[], nrows = 200); save_csv(fz, "step06_facts.csv")
+}
+
+# ---- Figures -----------------------------------------------------------------
+cat("\n[31] figures\n")
+# Coloured block behind each of two panels, with its title and axis numbers
+two_blocks <- function(p, fill = c("#efefef", "#fdfaf1")) {
+  g <- ggplotGrob(p); a <- g$layout
+  pan <- a[grepl("^panel", a$name), ]; pan <- pan[order(pan$l), ]
+  top <- min(a$t[grepl("^strip-t", a$name)]); bottom <- max(a$b[grepl("^axis-b", a$name)])
+  for (i in 1:2) g <- gtable::gtable_add_grob(g, grid::rectGrob(gp = grid::gpar(fill = fill[i], col = NA)),
+                                              t = top, b = bottom, l = pan$l[i], r = pan$r[i], z = 0.5, name = paste0("block", i))
+  g
+}
+save_fig <- function(p, name, w, h, blocks = FALSE) {
+  f <- file.path(fig, name)
+  draw <- function() {
+    g <- if (blocks) tryCatch(two_blocks(p), error = function(e) { cat("  no coloured blocks:", conditionMessage(e), "\n"); NULL })
+    if (is.null(g)) print(p) else { grid::grid.newpage(); grid::grid.draw(g) }
+  }
+  try_dev <- function(first, second) {
+    ok <- tryCatch({ first(); draw(); dev.off(); TRUE }, error = function(e) { if (dev.cur() > 1) dev.off(); FALSE })
+    if (!ok) tryCatch({ second(); draw(); dev.off() }, error = function(e) { if (dev.cur() > 1) dev.off(); cat("  not saved:", name, conditionMessage(e), "\n") })
+  }
+  try_dev(function() ragg::agg_png(paste0(f, ".png"), w, h, units = "in", res = 1200),
+          function() png(paste0(f, ".png"), w, h, units = "in", res = 1200, type = "cairo"))
+  try_dev(function() ragg::agg_tiff(paste0(f, ".tiff"), w, h, units = "in", res = 1200, compression = "lzw"),
+          function() tiff(paste0(f, ".tiff"), w, h, units = "in", res = 1200, compression = "lzw", type = "cairo"))
+  try_dev(function() cairo_pdf(paste0(f, ".pdf"), w, h),
+          function() pdf(paste0(f, ".pdf"), w, h))
+  cat("  saved:", name, "(png, tiff, pdf)\n")
+}
+
+blue <- "#2a78d6"; orange <- "#eb6834"; ink <- "#191919"; grey <- "#666666"
+signed <- function(x) gsub("-", "\u2212", ifelse(x > 0, paste0("+", x), as.character(x)))
+look <- theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.y = element_blank(),
+        panel.grid.major.x = element_line(colour = "#e6e6e6", linewidth = 0.3),
+        axis.text = element_text(colour = ink, size = 9), axis.title = element_text(colour = ink, size = 9.5),
+        axis.title.x = element_text(margin = margin(t = 8)), strip.text = element_text(colour = ink, face = "bold", size = 10, hjust = 0),
+        panel.spacing.x = unit(1.6, "lines"), panel.spacing.y = unit(1, "lines"),
+        legend.position = "top", legend.justification = "left", legend.title = element_blank(), legend.text = element_text(size = 9),
+        plot.margin = margin(6, 14, 6, 6))
+look2 <- look +
+  theme(panel.grid.major.x = element_line(colour = "#d6d6d6", linewidth = 0.3), panel.spacing.x = unit(0.5, "lines"),
+        axis.text.x = element_text(margin = margin(t = 3, b = 5)), axis.title.x = element_text(margin = margin(t = 6)),
+        strip.text = element_text(margin = margin(5, 4, 5, 6)), strip.clip = "off")
+zero <- geom_vline(xintercept = 0, colour = grey, linewidth = 0.4)
+
+# Figure 1: production period
+pr <- fread(file.path(out, "step01_production_period.csv"), encoding = "UTF-8")
+f1 <- rbind(pr[, .(power, period, kind = "Raw difference", est = raw, lo = raw_lo, hi = raw_hi)],
+            pr[, .(power, period, kind = "Same product type", est = A_type, lo = A_type_lo, hi = A_type_hi)])
+f1[period == "2010-14" & kind == "Same product type", est := 0]
+f1 <- f1[!is.na(est)]
+nice <- function(x) sub("^before", "Before", gsub("-", "\u2013", x))
+f1[, period := factor(nice(period), levels = rev(nice(labs)))]
+f1[, power := factor(ifelse(power == "powered", "Powered items", "Unpowered items"), levels = c("Powered items", "Unpowered items"))]
+f1[, kind := factor(kind, levels = c("Same product type", "Raw difference"))]
+f1[, y := as.integer(period) + ifelse(kind == "Same product type", 0.16, -0.16)]
+p1 <- ggplot(f1, aes(est, y, colour = kind, shape = kind)) + zero +
+  geom_linerange(aes(xmin = lo, xmax = hi), linewidth = 0.6, na.rm = TRUE) + geom_point(size = 2.1, fill = "white", stroke = 0.8) +
+  facet_grid(. ~ power, scales = "free_x", space = "free_x") + scale_x_continuous(labels = signed, breaks = scales::breaks_width(5), expand = expansion(add = 1.4)) +
+  scale_y_continuous(breaks = seq_along(levels(f1$period)), labels = levels(f1$period), expand = expansion(add = 0.5)) +
+  scale_colour_manual(values = c(blue, orange)) + scale_shape_manual(values = c(16, 23)) +
+  labs(x = "Difference in repair success from items made in 2010\u201314 (percentage points)", y = "Production period") + look2
+save_fig(p1, "figure1_production_period", 6.85, 4.6, blocks = TRUE)
+
+# Figure 2: reasons for failure
+rs <- fread(file.path(out, "step01_outcomes_and_reasons.csv"), encoding = "UTF-8")[part == "reason for failure"]
+rp <- fread(file.path(out, "step03_reasons_per_100.csv"), encoding = "UTF-8")
+if (nrow(rs) && nrow(rp)) {
+  rp <- rp[version == "weighted for missing reasons"]
+  panels <- c("Among 100 failed repairs\nwith a known reason", "Among 100 items brought")
+  f2 <- rbind(rs[, .(item, panel = panels[1], est = A_type, lo = A_type_lo, hi = A_type_hi)],
+              rp[, .(item, panel = panels[2], est = A_type, lo = A_type_lo, hi = A_type_hi)])
+  f2[, item := factor(item, levels = rs[order(A_type), item])]
+  f2[, panel := factor(panel, levels = panels)]
+  p2 <- ggplot(f2, aes(est, item)) + zero +
+    geom_linerange(aes(xmin = lo, xmax = hi), colour = blue, linewidth = 0.7) + geom_point(colour = blue, size = 2.4) +
+    facet_grid(. ~ panel, scales = "free_x") + scale_x_continuous(labels = signed, breaks = function(l) if (diff(l) > 12) seq(-10, 10, 5) else seq(-4, 4, 1), expand = expansion(mult = 0.1)) +
+    labs(x = "Older than 20 years minus newer (percentage points)", y = NULL) + look2 +
+    theme(strip.text = element_text(vjust = 0))
+  save_fig(p2, "figure2_failure_reasons", 6.85, 3.4, blocks = TRUE)
+}
+
+# Figure 3: products
+bp <- fread(file.path(out, "step00_by_product.csv"), encoding = "UTF-8")
+bp[, product := sub("^Unpowered - ", "", product)]
+bp[, product := factor(product, levels = unique(product[order(diff)]))]
+bp[, power := factor(ifelse(power == "powered", "Powered", "Unpowered"), levels = c("Powered", "Unpowered"))]
+bp[, sig := factor(ifelse(q_BH < .05, "Clear difference (corrected p < 0.05)", "No clear difference"),
+                   levels = c("Clear difference (corrected p < 0.05)", "No clear difference"))]
+p3 <- ggplot(bp, aes(diff, product, colour = sig, shape = sig)) + zero +
+  geom_linerange(aes(xmin = lo, xmax = hi), linewidth = 0.6) + geom_point(size = 2.1, fill = "white", stroke = 0.8) +
+  facet_grid(power ~ ., scales = "free_y", space = "free_y") + scale_x_continuous(labels = signed, breaks = scales::breaks_width(5)) +
+  scale_colour_manual(values = c(blue, "#8a8a8a"), drop = FALSE) + scale_shape_manual(values = c(16, 21), drop = FALSE) +
+  labs(x = "Older than 20 years minus newer (percentage points)", y = NULL) + look +
+  theme(strip.text.y = element_text(angle = 270, hjust = 0.5))
+save_fig(p3, "figure3_products", 6.85, 7.6)
+
+# Figure 4: age bands and age limits
+ab <- fread(file.path(out, "step03_age_bands.csv"), encoding = "UTF-8")[power == "powered" & !grepl("^linear", band) & !is.na(A_type)]
+al <- fread(file.path(out, "step04_age_limits.csv"), encoding = "UTF-8")[power == "powered"]
+panels <- c("By age, compared with 0\u20132 years", "By age limit, older minus newer")
+ab[, x0 := c(3, 6, 11, 16, 21, 31, 41)][, x1 := c(5, 10, 15, 20, 30, 40, 50)]
+kinds4 <- c("Compared with all other items", "Compared with items up to 10 years old")
+f4a <- ab[, .(panel = panels[1], x0 = x0 - 0.5, x1 = x1 + 0.5, mid = (x0 + x1) / 2, est = A_type, lo = A_type_lo, hi = A_type_hi)]
+f4b <- rbind(al[, .(panel = panels[2], limit, kind = kinds4[1], est = gap, lo = gap_lo, hi = gap_hi)],
+             al[!is.na(gap_vs_10), .(panel = panels[2], limit, kind = kinds4[2], est = gap_vs_10, lo = gap_vs_10_lo, hi = gap_vs_10_hi)])
+f4a[, panel := factor(panel, levels = panels)]; f4b[, panel := factor(panel, levels = panels)]; f4b[, kind := factor(kind, levels = kinds4)]
+p4 <- ggplot() + geom_hline(yintercept = 0, colour = grey, linewidth = 0.4) +
+  geom_segment(data = f4a, aes(x = x0, xend = x1, y = est, yend = est), colour = ink, linewidth = 1) +
+  geom_linerange(data = f4a, aes(x = mid, ymin = lo, ymax = hi), colour = ink, linewidth = 0.5) +
+  geom_ribbon(data = f4b, aes(limit, ymin = lo, ymax = hi, fill = kind), alpha = 0.16) +
+  geom_line(data = f4b, aes(limit, est, colour = kind, linetype = kind), linewidth = 0.8) +
+  facet_grid(. ~ panel, scales = "free_x", space = "fixed") + scale_x_continuous(breaks = seq(10, 50, 10), expand = expansion(mult = 0.06)) +
+  scale_y_continuous(labels = signed, breaks = seq(-2, 6, 2), limits = c(-1, 6)) + scale_colour_manual(values = c(blue, orange)) + scale_fill_manual(values = c(blue, orange)) +
+  scale_linetype_manual(values = c("solid", "22")) +
+  labs(x = "Age or age limit (years)", y = "Difference in repair success\n(percentage points)") + look2 +
+  theme(panel.grid.major.y = element_line(colour = "#d6d6d6", linewidth = 0.3), panel.grid.major.x = element_blank(), legend.justification = "right", legend.key.width = unit(1.6, "lines"))
+save_fig(p4, "figure4_age_limits", 6.85, 3.9, blocks = TRUE)
+
+cat("\nDONE. Output folder:", out, "\n")
